@@ -2067,6 +2067,7 @@ public:
         ls.analysis.multiRes    = parameters_.read("analysisMultiRes") >= 0.5f;
         // v22 research-derived options.
         ls.analysis.reverseTracking = parameters_.read("analysisReverseTracking") >= 0.5f;
+        ls.analysis.trackTest       = parameters_.read("analysisTrackTest") >= 0.5f;
         ls.analysis.clampResidual   = parameters_.read("analysisClampResidual") >= 0.5f;
         ls.synth.residualDensity      = static_cast<int>(std::lround(parameters_.read("residualDensity")));
         ls.synth.animationShimmerDb   = static_cast<double>(parameters_.read("animationShimmerDb"));
@@ -2873,6 +2874,7 @@ private:
         params.SMR_cont = parameters_.read("analysisSmrContribution");
         params.multiRes = parameters_.read("analysisMultiRes") >= 0.5f;
         params.reverseTracking = parameters_.read("analysisReverseTracking") >= 0.5f;
+        params.trackTest = parameters_.read("analysisTrackTest") >= 0.5f;
         params.clampResidual = parameters_.read("analysisClampResidual") >= 0.5f;
         return params;
     }

@@ -488,6 +488,23 @@ target_compile_features(analysis_autotune_test PRIVATE cxx_std_17)
 target_link_libraries(analysis_autotune_test PRIVATE ats_engine)
 add_test(NAME analysis_autotune_test COMMAND analysis_autotune_test WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
+# Investigation step 2: ranks auto-tune loss variants against true model error
+# on sounds with known partials and noise. The full run takes about a minute;
+# ctest runs the one-sound sanity grid.
+add_executable(autotune_loss_ranking_bench autotune_loss_ranking_bench.cpp)
+target_include_directories(autotune_loss_ranking_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src/core" "${CMAKE_CURRENT_SOURCE_DIR}/../src/engine" "${ATS_ATSA_SOURCE_DIR}")
+target_compile_features(autotune_loss_ranking_bench PRIVATE cxx_std_17)
+target_link_libraries(autotune_loss_ranking_bench PRIVATE ats_engine)
+add_test(NAME autotune_loss_ranking_bench COMMAND autotune_loss_ranking_bench --quick WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# Same sanity run through the opt-in analysis paths (DDM centre, assignment
+# matcher, track test).
+add_test(NAME autotune_loss_ranking_bench_optin COMMAND autotune_loss_ranking_bench --quick --ddm-peaks --assign-tracker --track-test WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# The 2026-11-28 options through the same path: residual floor with the
+# likelihood test, the search comparison and the excerpt screening.
+add_test(NAME autotune_loss_ranking_bench_resid_floor COMMAND autotune_loss_ranking_bench --quick --track-lr --resid-floor WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME autotune_search_bench COMMAND autotune_loss_ranking_bench --quick --search --seeds 1 --budget 12 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME autotune_excerpt_bench COMMAND autotune_loss_ranking_bench --quick --excerpt 0.5 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
 add_executable(source_import_service_test source_import_service_test.cpp)
 target_include_directories(source_import_service_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/../src/core"
@@ -775,6 +792,20 @@ if(MSVC)
   target_compile_definitions(estimator_accuracy_test PRIVATE _USE_MATH_DEFINES)
 endif()
 
+# Investigation step 1 benches (reports/ATS mathematical methods survey.md):
+# production estimators against the Cramer-Rao bound, and the peak matcher on
+# reference partials with seeded damage.
+foreach(_bench estimator_crb_bench tracker_bench noise_track_bench cluster_fit_bench)
+  add_executable(${_bench} ${_bench}.c)
+  target_link_libraries(${_bench} PRIVATE atsa)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(${_bench} PRIVATE m)
+  endif()
+  if(MSVC)
+    target_compile_definitions(${_bench} PRIVATE _USE_MATH_DEFINES)
+  endif()
+endforeach()
+
 add_executable(multires_resolution_test multires_resolution_test.c)
 target_link_libraries(multires_resolution_test PRIVATE atsa)
 if(UNIX AND NOT APPLE)
@@ -845,6 +876,10 @@ add_test(NAME ats_roundtrip COMMAND $<TARGET_FILE:ats_roundtrip> WORKING_DIRECTO
 add_test(NAME atsa_residual_test COMMAND $<TARGET_FILE:atsa_residual_test> WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 add_test(NAME atsa_residual_split_test COMMAND $<TARGET_FILE:atsa_residual_split_test> WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 add_test(NAME estimator_accuracy_test COMMAND $<TARGET_FILE:estimator_accuracy_test> WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+add_test(NAME estimator_crb_bench COMMAND $<TARGET_FILE:estimator_crb_bench> --trials 100 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+add_test(NAME tracker_bench COMMAND $<TARGET_FILE:tracker_bench> WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+add_test(NAME noise_track_bench COMMAND $<TARGET_FILE:noise_track_bench> --quick WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+add_test(NAME cluster_fit_bench COMMAND $<TARGET_FILE:cluster_fit_bench> --quick WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 add_test(NAME multires_resolution_test COMMAND $<TARGET_FILE:multires_resolution_test> WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 add_test(NAME ifft_synth_test COMMAND $<TARGET_FILE:ifft_synth_test> WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 

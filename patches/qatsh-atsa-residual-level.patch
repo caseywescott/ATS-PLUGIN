@@ -1,0 +1,20 @@
+--- a/src/atsa/atsa.h
++++ b/src/atsa/atsa.h
+@@ -115,7 +115,16 @@
+ #define  ATSA_MAX_DB_SPL 100.0
+ #define  ATSA_NOISE_THRESHOLD -120
+ #define  ATSA_CRITICAL_BANDS 25
+-#define  ATSA_NOISE_VARIANCE 0.04 
++/* ATSA_RESIDUAL_LEVEL: 1/18, was 0.04. residual_analysis stores, per band,
++   the one-sided sum of |X|^2 / N over a window of M samples, which for noise
++   of power P in the band is M P / 2. Synthesis plays a band as a sinusoid of
++   amplitude A = sqrt(E / (M * ATSA_NOISE_VARIANCE)) times randi, a linearly
++   interpolated uniform in [-1, 1] of mean square 2/9, so its power is
++   A^2 * (1/2) * (2/9) = E / (9 M ATSA_NOISE_VARIANCE). That equals P only
++   for ATSA_NOISE_VARIANCE = 1/18; with 0.04 every band came out 1/0.72 of
++   its power, +1.43 dB (measured +1.0 to +1.5 dB in bands with no partials,
++   tests/autotune_loss_ranking_bench.cpp). */
++#define  ATSA_NOISE_VARIANCE (1.0 / 18.0)
+ 
+ /* array of critical band frequency edges based on data from: 
+  * Zwicker, Fastl (1990) "Psychoacoustics Facts and Models", 

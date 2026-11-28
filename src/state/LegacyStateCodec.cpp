@@ -292,6 +292,8 @@ std::vector<std::byte> LegacyStateCodec::encode(const LegacyState& state, std::u
         writer.writeF64(state.smearnov.weightTransientness);
         writer.writeU8(state.morphOnsetAlignedWarp ? 1 : 0);
     }
+    if (version >= 23)
+        writer.writeU8(state.analysis.trackTest ? 1 : 0);
     return std::move(writer).take();
 }
 
@@ -406,6 +408,12 @@ std::optional<LegacyState> LegacyStateCodec::decode(const void* data, std::size_
         state.analysis.clampResidual = clamp != 0;
         state.synth.residualDensity = density;
         state.synth.transposeCharacter = character != 0;
+    }
+    if (version >= 23)
+    {
+        std::uint8_t trackTest = 0;
+        if (!reader.readU8(trackTest)) return std::nullopt;
+        state.analysis.trackTest = trackTest != 0;
     }
     if (!validState(state) || reader.remaining() != 0) return std::nullopt;
     return state;

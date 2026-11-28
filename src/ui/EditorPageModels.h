@@ -27,7 +27,7 @@ struct AnalysisControl
 class AnalysisPageModel
 {
 public:
-    static constexpr std::size_t kControlCount = 20;
+    static constexpr std::size_t kControlCount = 21;
 
     [[nodiscard]] static constexpr std::array<std::string_view, kControlCount> controlIds() noexcept
     {
@@ -36,7 +36,7 @@ public:
                  "analysisHopSize", "analysisLowestMag", "analysisTrackLen", "analysisMinSegLen",
                  "analysisMinGapLen", "analysisSmrThreshold", "analysisMinSegSmr",
                  "analysisLastPeakContribution", "analysisSmrContribution", "analysisMultiRes",
-                 "analysisReverseTracking", "analysisClampResidual" };
+                 "analysisReverseTracking", "analysisClampResidual", "analysisTrackTest" };
     }
 
     [[nodiscard]] const std::array<AnalysisControl, kControlCount>& controls() const noexcept

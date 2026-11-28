@@ -1,0 +1,400 @@
+--- a/src/atsa/atsa.h
++++ b/src/atsa/atsa.h
+@@ -163,6 +163,13 @@
+      test after optimize_sound, so their energy goes to the residual
+      (atsa_track_test in tracker.c); 0 (default) keeps every partial. */
+   int track_test;
++  /* ATSA_PEAK_FLOOR: peak_floor = 1 estimates the local noise floor of every
++     frame and stores it on each peak (ATS_PEAK.nfloor). floor_gate_db > 0
++     also drops, before tracking, every peak less than that many dB above its
++     floor (and implies the estimate). Both 0 (default, and what a zeroed
++     ANARGS gives): no estimate, nfloor = 0, analysis bit-identical. */
++  int peak_floor;
++  double floor_gate_db;
+   /* parameters computed from command line */
+   int first_smp;
+   int cycle_smp;
+@@ -206,6 +213,11 @@
+      not run, so peaks degrade to the stationary model. */
+   double frq_slope;
+   double amp_slope;
++  /* ATSA_PEAK_FLOOR: local noise floor at the peak's frequency, as an
++     amplitude in the same units as amp (the RMS magnitude a noise-only bin
++     would have there), so amp/nfloor is the peak-to-floor ratio. Zero when
++     the floor was not estimated (see atsa_peak_floor). */
++  double nfloor;
+ } ATS_PEAK;
+ 
+ /* ATS_FRAME
+@@ -445,6 +457,47 @@
+ void build_mainlobe_gain(const double *window, int win_size, int fft_size, double *table, int res);
+ void set_mainlobe_gain(const double *table, int res);
+ 
++/* ATSA_PEAK_FLOOR: per-frame noise floor from the magnitude spectrum.
++ * mags[0..n_bins) are the norm-scaled bin magnitudes of one frame (what
++ * peak_detection works on) and h / dh the window and derivative-window
++ * spectra they came from. The floor power is the ATSA_FLOOR_QUANTILE
++ * quantile of mags^2 over half-overlapping blocks of 2*ATSA_FLOOR_HALF_WINBINS
++ * window bins (a window bin is srate/win_size Hz), divided by the same
++ * quantile of a unit-mean exponential variable, which is the distribution of
++ * a noise bin's power; block values are interpolated in the log domain to
++ * each peak's frequency and the square root is written to peaks[i].nfloor.
++ *
++ * Where main lobes overlap no noise bin is visible and the quantile reads
++ * the partials themselves (48 dB high for equal harmonics 4 window bins
++ * apart, 50 dB above the noise), and the magnitudes alone do not show it:
++ * half-overlapped random-phase harmonics have the same lower tail as noise.
++ * The phase does. A local maximum is coherent when the reassigned frequencies
++ * one window bin either side of it agree with its own within
++ * ATSA_FLOOR_COH_WINBINS (3.5% of noise maxima, 99% of resolved partials 30 dB
++ * up). A block whose coherent maxima, at one 8-bin main lobe each, cover
++ * ATSA_FLOOR_MAX_COVER of it or more has no floor: peaks nearest to it get
++ * nfloor = 0 (unknown). dh == NULL skips the check. Bins 0 and 1 are skipped.
++ * Numbers from tests/noise_track_bench.c. The check needs partials at least
++ * about 4 window bins apart; closer than that the reassigned frequencies of
++ * neighbours disturb each other and nothing in one frame tells the partials
++ * from noise.
++ *
++ * block_dense, when not NULL, receives one flag per block (atsa_floor_blocks
++ * entries): 1 where the coherent maxima reach the cover limit. tracker() uses
++ * them across frames (ATSA_FLOOR_PERSIST_S): partials persist and flukes of
++ * noise do not, so a block flagged in two frames within that time has no
++ * floor in the frames between either. atsa_floor_block_of gives the block
++ * nearest a frequency, the one that decides whether a peak has a floor. */
++#define ATSA_FLOOR_HALF_WINBINS 32.0
++#define ATSA_FLOOR_QUANTILE 0.25
++#define ATSA_FLOOR_COH_WINBINS 0.2
++#define ATSA_FLOOR_MAX_COVER 0.5
++#define ATSA_FLOOR_PERSIST_S 0.1
++void atsa_peak_floor(ATS_FFT *h, ATS_FFT *dh, const double *mags, int n_bins, int win_size,
++                     ATS_PEAK *peaks, int n_peaks, int *block_dense);
++int atsa_floor_blocks(int n_bins, int fft_size, int win_size);
++int atsa_floor_block_of(double frq, int n_bins, int fft_size, int win_size, int srate);
++
+ /* peak-tracking.c */
+ 
+ /* peak_tracking
+--- a/src/atsa/peak-detection.c
++++ b/src/atsa/peak-detection.c
+@@ -75,6 +75,7 @@
+   ats_peak.smr = 0.0;
+   ats_peak.frq_slope = 0.0; /* ATSA_DDM_SLOPES: stationary unless DDM fills it */
+   ats_peak.amp_slope = 0.0;
++  ats_peak.nfloor = 0.0; /* ATSA_PEAK_FLOOR: unknown unless atsa_peak_floor fills it */
+ 
+   if (scratch_mags != NULL && scratch_phase != NULL) {
+     fftmags = scratch_mags;
+@@ -126,6 +127,175 @@
+     free(fftphase);
+   }
+   return(peaks);
++}
++
++/* floor_select
++ * ============
++ * ATSA_PEAK_FLOOR: k-th smallest of v[0..n) (quickselect; reorders v).
++ */
++static double floor_select(double *v, int n, int k)
++{
++  int lo = 0, hi = n - 1;
++  while (lo < hi) {
++    double pivot = v[(lo + hi) / 2], t;
++    int i = lo, j = hi;
++    while (i <= j) {
++      while (v[i] < pivot) i++;
++      while (v[j] > pivot) j--;
++      if (i <= j) { t = v[i]; v[i] = v[j]; v[j] = t; i++; j--; }
++    }
++    if (k <= j) hi = j;
++    else if (k >= i) lo = i;
++    else break;
++  }
++  return v[k];
++}
++
++/* floor_geom
++ * ==========
++ * ATSA_PEAK_FLOOR: block layout over bins [2, n_bins): half-overlapping
++ * blocks of *len bins every *half bins, the last pulled back to end at n_bins.
++ * Returns the number of blocks (0 when there are too few bins).
++ */
++#define ATSA_FLOOR_LO 2
++static int floor_geom(int n_bins, int fft_size, int win_size, int *half, int *len)
++{
++  int n = n_bins - ATSA_FLOOR_LO;
++  if (n < 8 || fft_size <= 0 || win_size <= 0) return 0;
++  *half = (int)(ATSA_FLOOR_HALF_WINBINS * (double)fft_size / (double)win_size + 0.5);
++  if (*half < 4) *half = 4;
++  *len = 2 * *half;
++  if (*len > n) *len = n;
++  return (n > *len) ? (n - *len + *half - 1) / *half + 1 : 1;
++}
++
++static int floor_block_start(int b, int half, int len, int n_bins)
++{
++  int start = ATSA_FLOOR_LO + b * half;
++  if (start + len > n_bins) start = n_bins - len;
++  return start;
++}
++
++int atsa_floor_blocks(int n_bins, int fft_size, int win_size)
++{
++  int half, len;
++  return floor_geom(n_bins, fft_size, win_size, &half, &len);
++}
++
++/* block whose centre is nearest to position x (in fft bins) */
++static int floor_nearest(double x, int nb, int half, int len, int n_bins)
++{
++  int b, best = 0;
++  double bd = 1.0e300;
++  if (nb <= 1) return 0;
++  b = (int)((x - (double)ATSA_FLOOR_LO - 0.5 * (double)(len - 1)) / (double)half);
++  if (b < 0) b = 0;
++  if (b > nb - 2) b = nb - 2;
++  for (; b < nb && b >= 0; b++) {
++    double c = (double)floor_block_start(b, half, len, n_bins) + 0.5 * (double)(len - 1);
++    double d = fabs(x - c);
++    if (d < bd) { bd = d; best = b; }
++    else break;
++  }
++  return best;
++}
++
++int atsa_floor_block_of(double frq, int n_bins, int fft_size, int win_size, int srate)
++{
++  int half, len, nb = floor_geom(n_bins, fft_size, win_size, &half, &len);
++  if (nb <= 0 || srate <= 0) return -1;
++  return floor_nearest(frq * (double)fft_size / (double)srate, nb, half, len, n_bins);
++}
++
++/* atsa_peak_floor
++ * ===============
++ * ATSA_PEAK_FLOOR: see atsa.h.
++ */
++void atsa_peak_floor(ATS_FFT *h, ATS_FFT *dh, const double *mags, int n_bins, int win_size,
++                     ATS_PEAK *peaks, int n_peaks, int *block_dense)
++{
++  int half = 0, len = 0, nb, b, i, k, pad, fft_size, srate;
++  double *blk, *lnf, scale, bin_hz, pad_d;
++  int *coh;
++  if (h == NULL || mags == NULL) return;
++  fft_size = h->size;
++  srate = h->rate;
++  nb = floor_geom(n_bins, fft_size, win_size, &half, &len);
++  if (nb <= 0 || srate <= 0) return;
++  pad_d = (double)fft_size / (double)win_size; /* fft bins per window bin */
++  blk = (double *)malloc((size_t)len * sizeof(double));
++  lnf = (double *)malloc((size_t)nb * sizeof(double));
++  coh = (int *)calloc((size_t)nb, sizeof(int));
++  if (blk == NULL || lnf == NULL || coh == NULL) { free(blk); free(lnf); free(coh); return; }
++  bin_hz = (double)srate / (double)fft_size;
++  /* coherent local maxima per block */
++  pad = (int)(pad_d + 0.5);
++  if (pad < 1) pad = 1;
++  if (dh != NULL) {
++    const double tol = ATSA_FLOOR_COH_WINBINS * (double)srate / (double)win_size;
++    int k0 = (ATSA_FLOOR_LO > pad) ? ATSA_FLOOR_LO : pad;
++    for (k = k0; k + pad < n_bins; k++) {
++      double f0, fa, fb;
++      if (!(mags[k] > mags[k-1] && mags[k] > mags[k+1])) continue;
++      f0 = reassign_frq(h, dh, k);
++      fa = reassign_frq(h, dh, k - pad);
++      fb = reassign_frq(h, dh, k + pad);
++      if (f0 <= 0.0 || fa <= 0.0 || fb <= 0.0) continue;
++      if (fabs(fa - f0) >= tol || fabs(fb - f0) >= tol) continue;
++      /* at most two regular blocks hold bin k, plus the pulled-back last one */
++      b = (k - ATSA_FLOOR_LO) / half;
++      if (b > nb - 1) b = nb - 1;
++      for (i = b; i >= 0 && i >= b - 1; i--) {
++        int start = floor_block_start(i, half, len, n_bins);
++        if (k >= start && k < start + len) coh[i]++;
++      }
++    }
++  }
++  k = (int)(ATSA_FLOOR_QUANTILE * (double)len);
++  if (k > len - 1) k = len - 1;
++  /* the (k + 1/2)/len quantile of a unit-mean exponential */
++  scale = -log(1.0 - ((double)k + 0.5) / (double)len);
++  for (b = 0; b < nb; b++) {
++    int start = floor_block_start(b, half, len, n_bins);
++    /* one 8-window-bin main lobe per coherent maximum */
++    int dense = ((double)coh[b] * 8.0 * pad_d >= ATSA_FLOOR_MAX_COVER * (double)len);
++    double q;
++    if (block_dense != NULL) block_dense[b] = dense;
++    if (dense) { lnf[b] = -1.0e300; continue; }
++    for (i = 0; i < len; i++) blk[i] = mags[start + i] * mags[start + i];
++    q = floor_select(blk, len, k) / scale;
++    lnf[b] = (q > 0.0) ? log(q) : -1.0e300; /* digital silence: no floor */
++  }
++  for (i = 0; peaks != NULL && i < n_peaks; i++) {
++    double x = peaks[i].frq / bin_hz, l, c0, w;
++    int o;
++    /* the nearest block decides whether there is a floor; its neighbour on
++       the peak's side only refines it. Interpolation is linear in log power
++       against log frequency, which is exact for power-law noise; below the
++       first block centre the same line is continued (slope held between 0
++       and -2.5, flat to a little steeper than 1/f^2), because that is where
++       coloured noise rises fastest and a constant would leave its peaks
++       standing tall. */
++    b = floor_nearest(x, nb, half, len, n_bins);
++    l = lnf[b];
++    c0 = (double)floor_block_start(b, half, len, n_bins) + 0.5 * (double)(len - 1);
++    o = (x >= c0) ? b + 1 : b - 1;
++    if (o < 0 && nb > 1) o = 1; /* below the first centre: extrapolate from blocks 0 and 1 */
++    if (l > -1.0e299 && o >= 0 && o < nb && o != b && lnf[o] > -1.0e299 && x > 0.5) {
++      double c1 = (double)floor_block_start(o, half, len, n_bins) + 0.5 * (double)(len - 1);
++      if (c1 != c0 && c0 > 0.0 && c1 > 0.0) {
++        double slope = (lnf[o] - l) / (log(c1) - log(c0));
++        w = log(x) - log(c0);
++        if (x < c0 && b == 0) { /* extrapolation */
++          if (slope > 0.0) slope = 0.0;
++          if (slope < -2.5) slope = -2.5;
++        }
++        l += slope * w;
++      }
++    }
++    peaks[i].nfloor = (l <= -1.0e299) ? 0.0 : exp(0.5 * l);
++  }
++  free(blk); free(lnf); free(coh);
+ }
+ 
+ /* reassign_frq
+--- a/src/atsa/tracker.c
++++ b/src/atsa/tracker.c
+@@ -318,7 +318,13 @@
+       }
+       /* attach peaks to ana_frames */
+       ana_frames[frame_n].peaks = peaks;
+-      ana_frames[frame_n].n_peaks = n_partials;
++      /* ATSA_PEAK_FLOOR: the array length, not the running track count. They
++         are equal whenever every track has an entry in the frame, which holds
++         except when a peak-less frame comes before the track list exists
++         (frame 0 has peaks, frame 1 has none): the next frame then numbers
++         its peaks from n_partials and the old count read past the array. The
++         floor gate makes peak-less frames common on noise. */
++      ana_frames[frame_n].n_peaks = peaks_size;
+       /* free memory */
+       free(unmatched_peaks);
+       unmatched_peaks = NULL;
+@@ -393,7 +399,64 @@
+   /* outputs, one slot per frame */
+   ATS_PEAK **frame_peaks;
+   int *frame_npeaks;
++  /* ATSA_PEAK_FLOOR: floor_on when the floor is estimated; floor_dense holds
++     floor_nb flags per frame from the default-window pass (blocks with no
++     floor), read across frames by floor_persist_gate */
++  int floor_on, floor_nb;
++  int *floor_dense;
+ } FrameCtx;
++
++/* ATSA_PEAK_FLOOR: after the frame stage. A block of the default-window
++ * spectrum flagged dense in two frames within ATSA_FLOOR_PERSIST_S of a frame
++ * has no floor in that frame either (partials persist; the flags come from a
++ * per-frame test that misses about half the frames once partials are under 4
++ * window bins apart or gliding). Then the gate: peaks less than gate_db above
++ * their floor are dropped; peaks with no floor are kept. A frame left with no
++ * peak becomes NULL, which is how an empty frame is represented. */
++static void floor_persist_gate(const FrameCtx *c, int frames, int n_bins, double gate_db)
++{
++  const ANARGS *anargs = c->anargs;
++  int nb = c->floor_nb, f, g, b, k;
++  int span = 0;
++  double ratio = (gate_db > 0.0) ? pow(10.0, gate_db / 20.0) : 0.0;
++  /* long-window peaks (multi-resolution, at or below the crossover) keep the
++     per-frame decision: their floor came from another block layout */
++  double min_frq = anargs->multi_res ? ((double)c->crossover_bin + 0.5) * anargs->fft_mag : 0.0;
++  int *nearby = NULL;
++  if (c->floor_dense != NULL && nb > 0 && anargs->hop_smp > 0) {
++    span = (int)ceil(ATSA_FLOOR_PERSIST_S * (double)anargs->srate / (double)anargs->hop_smp);
++    nearby = (int *)malloc((size_t)frames * (size_t)nb * sizeof(int));
++  }
++  if (nearby != NULL) {
++    /* nearby[f][b]: flagged frames within span of f (sliding count per block) */
++    for (b = 0; b < nb; b++) {
++      int cnt = 0;
++      for (g = 0; g <= span && g < frames; g++) cnt += c->floor_dense[(size_t)g * nb + b];
++      for (f = 0; f < frames; f++) {
++        nearby[(size_t)f * nb + b] = cnt;
++        if (f + span + 1 < frames) cnt += c->floor_dense[(size_t)(f + span + 1) * nb + b];
++        if (f - span >= 0) cnt -= c->floor_dense[(size_t)(f - span) * nb + b];
++      }
++    }
++  }
++  for (f = 0; f < frames; f++) {
++    ATS_PEAK *peaks = c->frame_peaks[f];
++    int n = 0, np = c->frame_npeaks[f];
++    if (peaks == NULL) continue;
++    for (k = 0; k < np; k++) {
++      if (nearby != NULL && peaks[k].nfloor > 0.0 && peaks[k].frq >= min_frq) {
++        b = atsa_floor_block_of(peaks[k].frq, n_bins, anargs->fft_size, anargs->win_size, anargs->srate);
++        if (b >= 0 && b < nb && nearby[(size_t)f * nb + b] >= 2) peaks[k].nfloor = 0.0;
++      }
++      if (ratio > 0.0 && peaks[k].nfloor > 0.0 && peaks[k].amp < ratio * peaks[k].nfloor) continue;
++      peaks[n++] = peaks[k];
++    }
++    c->frame_npeaks[f] = n;
++    if (n == 0) { free(peaks); c->frame_peaks[f] = NULL; }
++    else if (n < np) evaluate_smr(peaks, n); /* masking without the dropped peaks */
++  }
++  free(nearby);
++}
+ 
+ /* ATSA_PARALLEL: per-worker FFT scratch (one set per thread). */
+ typedef struct {
+@@ -480,6 +543,13 @@
+                            anargs->lowest_mag, c->norm, &peaks_size,
+                            s->polar_mags, s->polar_phase);
+   }
++  /* ATSA_PEAK_FLOOR: floor from this pass's magnitudes (still in the polar
++     scratch); the gate runs after all frames (floor_persist_gate) */
++  if (peaks != NULL && c->floor_on)
++    atsa_peak_floor(&s->fft, &s->dfft, s->polar_mags,
++                    anargs->highest_bin ? anargs->highest_bin : fft_size / 2,
++                    win_size, peaks, peaks_size,
++                    c->floor_dense ? c->floor_dense + (size_t)frame_n * (size_t)c->floor_nb : NULL);
+   if (peaks != NULL)
+     for (k = 0; k < peaks_size; k++) /* ATSA_DDM_CENTER */
+       ddm_refine(s->fsamps, c->window, c->dwindow, win_size, anargs->srate,
+@@ -507,6 +577,10 @@
+                           c->crossover_bin, anargs->lowest_mag, c->lnorm, &lpeaks_size,
+                           s->polar_mags, s->polar_phase);
+     set_mainlobe_gain(c->mlobe_gain, c->mlobe_res);
++    if (lpeaks != NULL && c->floor_on) /* ATSA_PEAK_FLOOR */
++      atsa_peak_floor(&s->lfft, &s->ldfft, s->polar_mags,
++                      c->crossover_bin ? c->crossover_bin : fft_size / 2,
++                      c->lwin_size, lpeaks, lpeaks_size, NULL);
+     if (lpeaks != NULL) {
+       for (k = 0; k < lpeaks_size; k++) /* ATSA_DDM_CENTER */
+         ddm_refine(s->lfsamps, c->lwindow, c->ldwindow, c->lwin_size, anargs->srate,
+@@ -848,12 +922,30 @@
+   frame_ctx.win_samps     = win_samps;
+   frame_ctx.frame_peaks   = frame_peaks;
+   frame_ctx.frame_npeaks  = frame_npeaks;
++  /* ATSA_PEAK_FLOOR */
++  frame_ctx.floor_on    = (anargs->peak_floor || anargs->floor_gate_db > 0.0);
++  frame_ctx.floor_nb    = 0;
++  frame_ctx.floor_dense = NULL;
++  if (frame_ctx.floor_on) {
++    frame_ctx.floor_nb = atsa_floor_blocks(anargs->highest_bin ? anargs->highest_bin : anargs->fft_size / 2,
++                                           anargs->fft_size, anargs->win_size);
++    if (frame_ctx.floor_nb > 0)
++      frame_ctx.floor_dense = (int *)calloc((size_t)anargs->frames * (size_t)frame_ctx.floor_nb, sizeof(int));
++  }
+ 
+   /* ATSA_PARALLEL: Phase A — independent per-frame peak extraction (windowing,
+      FFT, peak detection, DDM slopes, multi-res pass, SMR). Runs in parallel; the
+      result is identical to the serial pass because each frame writes only its own
+      slot and reads only read-only context. */
+   run_frame_stage(&frame_ctx);
++  /* ATSA_PEAK_FLOOR: floor persistence across frames, then the gate */
++  if (frame_ctx.floor_on) {
++    floor_persist_gate(&frame_ctx, anargs->frames,
++                       anargs->highest_bin ? anargs->highest_bin : anargs->fft_size / 2,
++                       anargs->floor_gate_db);
++    free(frame_ctx.floor_dense);
++    frame_ctx.floor_dense = NULL;
++  }
+ 
+   /* ATSA_PARALLEL: Phase B — serial, order-dependent peak tracking. Consumes the
+      per-frame peaks from Phase A in frame order; identical to the original serial

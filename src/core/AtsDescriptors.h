@@ -37,7 +37,7 @@ namespace ats
     - noisiness = E_res / (E_sin + E_res) with E_sin = sum a_i^2 and
       E_res = sum_b band_energy[b][f] / (window_size * ATSA_NOISE_VARIANCE):
       the ATS residual stores per-band energies that the synthesiser turns
-      into a band RMS amplitude via sqrt(E / (window_size * 0.04)) (ENG_RMS
+      into a band RMS amplitude via sqrt(E / (window_size / 18)) (ENG_RMS
       in synthesis.c), so this division puts the residual on the same
       RMS^2 scale as the partial amplitudes squared.  0 when the model has
       no residual.

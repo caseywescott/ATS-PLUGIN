@@ -293,6 +293,176 @@
           "ATSA_VDSP_SETUP_ATOMIC"
         ]
       ]
+    },
+    {
+      "id": "nuttall-window",
+      "patch": "qatsh-atsa-nuttall-window.patch",
+      "checks": [
+        [
+          "atsa.h",
+          "ATSA_NUTTALL_WINDOW"
+        ],
+        [
+          "other-utils.c",
+          "ATSA_NUTTALL_WINDOW"
+        ],
+        [
+          "tracker.c",
+          "ATSA_NUTTALL_WINDOW"
+        ]
+      ]
+    },
+    {
+      "id": "stage-api",
+      "patch": "qatsh-atsa-stage-api.patch",
+      "checks": [
+        [
+          "atsa.h",
+          "ATSA_STAGE_API"
+        ],
+        [
+          "tracker.c",
+          "int atsa_track_frames(ANARGS *anargs"
+        ]
+      ]
+    },
+    {
+      "id": "ddm-center",
+      "patch": "qatsh-atsa-ddm-center.patch",
+      "checks": [
+        [
+          "atsa.h",
+          "ATSA_DDM_CENTER"
+        ],
+        [
+          "tracker.c",
+          "ATSA_DDM_MISFIT"
+        ]
+      ]
+    },
+    {
+      "id": "assign-tracker",
+      "patch": "qatsh-atsa-assign-tracker.patch",
+      "checks": [
+        [
+          "atsa.h",
+          "ATSA_ASSIGN_TRACKER"
+        ],
+        [
+          "peak-tracking.c",
+          "int atsa_track_frames_assign(ANARGS *anargs"
+        ]
+      ]
+    },
+    {
+      "id": "track-test",
+      "patch": "qatsh-atsa-track-test.patch",
+      "checks": [
+        [
+          "atsa.h",
+          "ATSA_TRACK_TEST"
+        ],
+        [
+          "tracker.c",
+          "int atsa_track_test(ATS_SOUND *sound)"
+        ]
+      ]
+    },
+    {
+      "id": "peak-floor",
+      "patch": "qatsh-atsa-peak-floor.patch",
+      "checks": [
+        [
+          "atsa.h",
+          "ATSA_PEAK_FLOOR"
+        ],
+        [
+          "peak-detection.c",
+          "void atsa_peak_floor(ATS_FFT *h, ATS_FFT *dh"
+        ],
+        [
+          "tracker.c",
+          "static void floor_persist_gate("
+        ]
+      ]
+    },
+    {
+      "id": "track-lr",
+      "patch": "qatsh-atsa-track-lr.patch",
+      "checks": [
+        [
+          "atsa.h",
+          "ATSA_TRACK_LR"
+        ],
+        [
+          "tracker.c",
+          "int atsa_track_test_lr(ATS_SOUND *sound, double **nfloor"
+        ]
+      ]
+    },
+    {
+      "id": "cluster-fit",
+      "patch": "qatsh-atsa-cluster-fit.patch",
+      "checks": [
+        [
+          "atsa.h",
+          "ATSA_CLUSTER_FIT"
+        ],
+        [
+          "peak-detection.c",
+          "int atsa_cluster_fit(ATS_FFT *h, double norm"
+        ],
+        [
+          "tracker.c",
+          "atsa_cluster_table_new(window, anargs->win_size)"
+        ]
+      ]
+    },
+    {
+      "id": "doublet-split",
+      "patch": "qatsh-atsa-doublet-split.patch",
+      "checks": [
+        [
+          "atsa.h",
+          "ATSA_DOUBLET_SPLIT"
+        ],
+        [
+          "peak-detection.c",
+          "int atsa_doublet_split(ATS_FFT *h, double norm"
+        ]
+      ]
+    },
+    {
+      "id": "resid-floor",
+      "patch": "qatsh-atsa-resid-floor.patch",
+      "checks": [
+        [
+          "atsa.h",
+          "ATSA_RESID_FLOOR"
+        ],
+        [
+          "peak-detection.c",
+          "int atsa_resid_floor(ATS_FFT *h, ATS_FFT *dh"
+        ],
+        [
+          "tracker.c",
+          "frame_ctx.floor_resid"
+        ]
+      ]
+    },
+    {
+      "id": "residual-level",
+      "patch": "qatsh-atsa-residual-level.patch",
+      "checks": [
+        [
+          "atsa.h",
+          "ATSA_RESIDUAL_LEVEL"
+        ],
+        [
+          "atsa.h",
+          "#define  ATSA_NOISE_VARIANCE (1.0 / 18.0)"
+        ]
+      ]
     }
   ]
 }

@@ -56,20 +56,17 @@ std::vector<Column> allColumns()
     const std::vector<float> partials { 0.0f, 320.0f };
 
     // SESSION: the spectrum spans the centre and right columns, so the right
-    // panel under it shows one group per tab above the bottom-anchored output
-    // group.  Each tab is walked as its own column.
+    // panel under it shows one group per tab (OUTPUT included).  Each tab is
+    // walked as its own column.
     const auto sessionPanels = AtsSessionPage::sessionPanels(pageArea());
     std::vector<Column> columns {
         { "session.left", &AtsSessionPage::leftRows(),
           ThemeLayout::panelContent(sessionPanels.left), false },
     };
-    const auto morphTab = AtsSessionPage::rightColumn(sessionPanels.right, 0);
-    for (int tab = 0; tab < 3; ++tab)
+    for (int tab = 0; tab < static_cast<int>(AtsSessionPage::kRightTabLabels.size()); ++tab)
         columns.push_back({ std::string("session.right.") + AtsSessionPage::kRightTabLabels[tab],
                             &AtsSessionPage::rightGroupRows(tab),
                             AtsSessionPage::rightColumn(sessionPanels.right, tab).rowArea, false });
-    columns.push_back({ "session.right.bottom", &AtsSessionPage::rightBottomRows(),
-                        morphTab.content, true });
 
     const std::vector<Column> others {
         { "analysis.left", &AtsAnalysisPage::leftRows(), panel(analysis, 0), false },
@@ -244,12 +241,18 @@ void checkSessionSpectrumSpansTheRightSide()
         }
         assert(!overlaps(p.centre, p.right));
         const auto centre = AtsSessionPage::centreRects(p);
-        assert(inside(centre.well, p.spectrum));
-        assert(inside(centre.timeline, p.centre) && inside(centre.context, p.centre));
+        assert(inside(centre.well, p.spectrum) && inside(centre.timeline, p.spectrum));
+        assert(inside(centre.context, p.centre));
+        // The timeline is docked under the spectrogram at its full width, so
+        // the two can share a time axis.
+        assert(centre.timeline.height > 0.0f);
+        assert(nearly(centre.timeline.x, centre.well.x) && nearly(centre.timeline.width, centre.well.width));
+        assert(centre.well.y + centre.well.height <= centre.timeline.y);
+        assert(centre.well.height >= AtsSessionPage::kMinSpectrumWellH - 1.0f);
 
         // The right panel holds its tab strip, each group and the output
         // group without the overflow guard dropping a control.
-        for (int tab = 0; tab < 3; ++tab)
+        for (int tab = 0; tab < static_cast<int>(AtsSessionPage::kRightTabLabels.size()); ++tab)
         {
             const auto right = AtsSessionPage::rightColumn(p.right, tab);
             assert(inside(right.rowArea, right.content));

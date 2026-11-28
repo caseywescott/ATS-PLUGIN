@@ -56,6 +56,47 @@ struct AnalysisParams
         the partials before it reaches the attack; the model is flipped back
         afterwards (AtsResidualFixes::reverseFrames). Plugin-side; not an ANARGS field. */
     bool reverseTracking = false;
+    /** ANARGS.ddm_center: take modulated peaks' frequency and amplitude from
+        the DDM window-centre estimate instead of reassignment and the
+        window-gain table (ATSA_DDM_CENTER). Opt-in; not saved in plugin
+        state. See docs/STATUS.md 2026-11-27. */
+    bool ddmCenterPeaks = false;
+    /** ANARGS.tracker_mode = 1: slope-aware optimal-assignment peak matcher
+        instead of the greedy one (ATSA_ASSIGN_TRACKER). Opt-in; not saved in
+        plugin state. See docs/STATUS.md 2026-11-27. */
+    bool assignmentTracker = false;
+    /** ANARGS.track_test: remove partials that fail the track-level
+        sinusoid test, so their energy goes to the residual
+        (ATSA_TRACK_TEST). Opt-in; parameter analysisTrackTest, saved from
+        state v23. */
+    bool trackTest = false;
+    /** ANARGS.track_test = 2: the track test with a stated error rate
+        (ATSA_TRACK_LR) in place of the fixed-threshold one; takes
+        precedence over trackTest. trackTestAlpha is the share of noise
+        tracks kept (0 = ATSA default, 0.001). Opt-in; not saved in plugin
+        state. See docs/STATUS.md 2026-11-27. */
+    bool trackLikelihoodTest = false;
+    double trackTestAlpha = 0.0;
+    /** ANARGS.cluster_fit: joint re-estimate of peaks closer than a main
+        lobe to each other (ATSA_CLUSTER_FIT; Blackman-Harris and Nuttall
+        windows). Opt-in; not saved in plugin state. See docs/STATUS.md
+        2026-11-27. */
+    bool clusterFit = false;
+    /** ANARGS.doublet_split: split a lone peak into two components when one
+        modulated partial cannot explain it and two steady ones can
+        (ATSA_DOUBLET_SPLIT). Opt-in; not saved in plugin state. */
+    bool doubletSplit = false;
+    /** ANARGS.resid_floor: noise floor under resolved partials, read from
+        the spectrum after the coherent peaks are subtracted
+        (ATSA_RESID_FLOOR). Only has an effect together with peakFloorGateDb
+        or trackLikelihoodTest. Opt-in; not saved in plugin state. See
+        docs/STATUS.md 2026-11-28. */
+    bool residFloor = false;
+    /** ANARGS.floor_gate_db: drop, before tracking, every peak less than
+        this many dB above the frame's local noise floor (ATSA_PEAK_FLOOR;
+        peaks where no floor is visible are kept). 0 = off. Opt-in; not
+        saved in plugin state. See docs/STATUS.md 2026-11-27. */
+    double peakFloorGateDb = 0.0;
     /** Serra 1997: after analysis, cap each residual band's energy at the
         source's own band energy for that frame (AtsResidualFixes::clampResidualToSource). */
     bool clampResidual = false;

@@ -1,0 +1,117 @@
+--- a/src/atsa/atsa.h
++++ b/src/atsa/atsa.h
+@@ -159,6 +159,10 @@
+   /* ATSA_ASSIGN_TRACKER: 0 (default) greedy matcher; 1 slope-aware optimal
+      assignment (atsa_track_frames_assign in peak-tracking.c). */
+   int tracker_mode;
++  /* ATSA_TRACK_TEST: 1 removes partials that fail the track-level sinusoid
++     test after optimize_sound, so their energy goes to the residual
++     (atsa_track_test in tracker.c); 0 (default) keeps every partial. */
++  int track_test;
+   /* parameters computed from command line */
+   int first_smp;
+   int cycle_smp;
+@@ -510,6 +514,10 @@
+    prediction). atsa_track_frames calls it when tracker_mode == 1. */
+ int atsa_track_frames_assign(ANARGS *anargs, ATS_PEAK **frame_peaks, const int *frame_npeaks,
+                              ATS_FRAME *ana_frames);
++/* ATSA_TRACK_TEST: zero the amplitude and SMR of every partial of an
++   analysed sound that fails the track-level sinusoid test; returns the
++   number removed. tracker() calls it when anargs->track_test is set. */
++int atsa_track_test(ATS_SOUND *sound);
+ 
+ /* save-load-sound.c */
+ 
+--- a/src/atsa/tracker.c
++++ b/src/atsa/tracker.c
+@@ -191,6 +191,77 @@
+   *amp_slope = e.amp_slope;
+ }
+ 
++/* atsa_track_test
++ * ===============
++ * ATSA_TRACK_TEST: track-level sinusoid test. A partial is removed (amplitude
++ * and SMR zeroed, frequency kept) when it is weak relative to the analysis and
++ * its frequency does not follow its own DDM slopes:
++ *  - its mean power over sounding frames is more than ATSA_TRACK_REL_DB below
++ *    that of the strongest partial in the sound, and
++ *  - the RMS over consecutive sounding frames of
++ *      (f[k+1] - f[k] - (s[k] + s[k+1]) dt / 2) / bin,  bin = srate / window_size
++ *    exceeds ATSA_TRACK_SLOPE_BINS, or it has no two consecutive sounding
++ *    frames.
++ * A sinusoid's frame-to-frame frequency change is what its chirp predicts; a
++ * peak picked from noise wanders by a sizeable fraction of a bin and its DDM
++ * slope does not explain it. The weakness condition is relative so the test
++ * does not depend on the recording level: an earlier version used mean SMR
++ * < 52 dB, but ATSA's SMR is partly absolute (dB SPL), and at -20 dB input it
++ * removed real partials (plucked string partial error +0.13). Thresholds from
++ * per-partial features of tests/autotune_loss_ranking_bench.cpp
++ * (--track-features, 6 sounds with known partials x 48 settings, at +10, 0 and
++ * -20 dB): at most 0.07% of the true partials' energy is removed at any level,
++ * and 99% of off-reference partials at 0 and +10 dB (16% at -20 dB, where the
++ * -60 dB peak floor already drops most noise peaks: 790 off-reference partials
++ * there against 23,850 at 0 dB). */
++#define ATSA_TRACK_REL_DB 25.0
++#define ATSA_TRACK_SLOPE_BINS 0.1
++int atsa_track_test(ATS_SOUND *sound)
++{
++  int p, f, removed = 0;
++  double bin, dt, ref = 0.0, floor_pow;
++  double *mean_pow, *slope_rms;
++  if (sound == NULL || sound->srate <= 0 || sound->window_size <= 0 || sound->partials <= 0) return 0;
++  bin = (double)sound->srate / (double)sound->window_size;
++  dt = (double)sound->frame_size / (double)sound->srate;
++  mean_pow = (double *)calloc((size_t)sound->partials, sizeof(double));
++  slope_rms = (double *)malloc((size_t)sound->partials * sizeof(double));
++  if (mean_pow == NULL || slope_rms == NULL) { free(mean_pow); free(slope_rms); return 0; }
++  for (p = 0; p < sound->partials; p++) {
++    double pow_sum = 0.0, e2 = 0.0;
++    int len = 0, links = 0;
++    for (f = 0; f < sound->frames; f++) {
++      if (!(sound->amp[p][f] > 0.0)) continue;
++      len++;
++      pow_sum += sound->amp[p][f] * sound->amp[p][f];
++      if (f + 1 < sound->frames && sound->amp[p][f+1] > 0.0) {
++        double e = (sound->frq[p][f+1] - sound->frq[p][f]
++                    - 0.5 * (sound->frq_slope[p][f] + sound->frq_slope[p][f+1]) * dt) / bin;
++        e2 += e * e;
++        links++;
++      }
++    }
++    mean_pow[p] = len > 0 ? pow_sum / len : 0.0;
++    slope_rms[p] = links > 0 ? sqrt(e2 / links) : -1.0; /* -1: no link */
++    if (mean_pow[p] > ref) ref = mean_pow[p];
++  }
++  floor_pow = ref * pow(10.0, -ATSA_TRACK_REL_DB / 10.0);
++  for (p = 0; p < sound->partials; p++) {
++    if (!(mean_pow[p] > 0.0)) continue;
++    if (mean_pow[p] < floor_pow
++        && (slope_rms[p] < 0.0 || slope_rms[p] > ATSA_TRACK_SLOPE_BINS)) {
++      for (f = 0; f < sound->frames; f++) {
++        sound->amp[p][f] = 0.0;
++        sound->smr[p][f] = 0.0;
++      }
++      removed++;
++    }
++  }
++  free(mean_pow);
++  free(slope_rms);
++  return removed;
++}
++
+ /* atsa_track_frames
+  * =================
+  * ATSA_STAGE_API: Phase B of tracker(), the serial, order-dependent peak
+@@ -844,6 +915,12 @@
+   /* optimize sound */
+   if (anargs->progress_cb != NULL) anargs->progress_cb(anargs->progress_user, 0.82);
+   optimize_sound(anargs, sound);
++  /* ATSA_TRACK_TEST: drop non-sinusoidal partials before the residual is
++     computed, so their energy is modelled as noise */
++  if (anargs->track_test) {
++    int removed = atsa_track_test(sound);
++    fprintf(stderr, "Track test removed %d of %d partials\n", removed, sound->partials);
++  }
+ 
+   /* compute  residual */
+   if( anargs->type == 3 || anargs->type == 4 ) {

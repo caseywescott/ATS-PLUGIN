@@ -8,7 +8,7 @@ namespace ats
 
 namespace
 {
-constexpr double kNoiseVariance = 0.04; // ATSA_NOISE_VARIANCE (synthesis.c)
+constexpr double kNoiseVariance = ATSA_NOISE_VARIANCE; // 1/18: see atsa.h (ATSA_RESIDUAL_LEVEL)
 constexpr double kTwoPi = 6.283185307179586;
 constexpr int kMaxCarriers = 64;
 

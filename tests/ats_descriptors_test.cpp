@@ -78,7 +78,7 @@ int main()
     // Band energy raises noisiness.
     auto noisy = makeHarmonic(f0, n, 5, 0.0, true);
     for (int b = 0; b < ATSA_CRITICAL_BANDS; ++b)
-        noisy.get()->band_energy[b][2] = 1764 * 0.04 * 0.1; // 0.1 RMS^2 per band
+        noisy.get()->band_energy[b][2] = 1764 * ATSA_NOISE_VARIANCE * 0.1; // 0.1 ENG_RMS^2 per band
     const auto dn = ats::describeFrame(noisy.get(), 2, f0);
     assert(near(dn.residualEnergy, 2.5, 1.0e-9));
     assert(dn.noisiness > 0.5 && near(dn.noisiness, 2.5 / (2.5 + sumA2), 1.0e-9));

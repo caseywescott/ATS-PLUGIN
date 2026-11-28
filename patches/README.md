@@ -531,3 +531,330 @@ only.
 
 CMake requires it by default (marker `ATSA_TRIM_SEGMENT_AVERAGE`). Covered by
 `tests/atsa_residual_split_test.c`.
+
+## `qatsh-atsa-nuttall-window.patch`
+
+Adds window type `NUTTALL` (4): Nuttall's (1981) four-term window with a
+continuous first derivative, coefficients 0.355768, 0.487396, 0.144232,
+0.012604. Its endpoints are exactly zero, which the derivative-window
+estimators (reassignment, DDM) assume when they drop the boundary term of
+their integration by parts; Blackman-Harris stops at 6e-5. `ATSA_WTYPE_MAX`
+replaces the hard-coded `<= 3` window-type range check in `tracker()`. The
+default window is unchanged (`ATSA_WTYPE` is still Blackman-Harris), so
+analysis is bit-identical unless `win_type = 4` is requested. The plugin's
+`analysisWinType` choice list still has four entries. Touches `atsa.h`,
+`other-utils.c` and `tracker.c`.
+
+Measured by `tests/estimator_crb_bench.c` (see `docs/STATUS.md`): the
+noise-free chirp-rate floor drops 2.5-17x and the stationary frequency floor
+3-8.5x (larger factors at N = 2049 than at 1025); at 30 dB per-sample SNR the windows agree within 2%, and with a
+neighbour 4 bins away Nuttall is 12-33% worse above 50 dB.
+
+```sh
+./scripts/apply_qatsh_nuttall_window.sh apply
+./scripts/apply_qatsh_nuttall_window.sh status
+```
+
+CMake requires it by default (marker `ATSA_NUTTALL_WINDOW`).
+
+## `qatsh-atsa-stage-api.patch`
+
+**Behaviour-preserving refactor** (analysis output verified byte-identical
+with and without multi-resolution). Exposes the analysis stages that
+`tracker()` runs so test benches can drive the production code directly:
+`atsa_make_dwindow` (the central-difference derivative window, previously
+duplicated for the default and long windows), `atsa_ddm_slopes` (the order-2
+DDM, previously `static ddm_slopes`) and `atsa_track_frames` (Phase B of
+`tracker()`, the serial peak matcher, moved verbatim; frame times are now set
+by the caller). Touches `atsa.h` and `tracker.c`. Apply after
+`qatsh-atsa-nuttall-window.patch`.
+
+```sh
+./scripts/apply_qatsh_stage_api.sh apply
+./scripts/apply_qatsh_stage_api.sh status
+```
+
+CMake requires it by default (marker `ATSA_STAGE_API`). Used by
+`tests/estimator_crb_bench.c` and `tests/tracker_bench.c`.
+
+## `qatsh-atsa-ddm-center.patch`
+
+**Opt-in** (`ANARGS.ddm_center = 1`, plugin `AnalysisParams::ddmCenterPeaks`;
+default output is byte-identical). Generalises the DDM to
+`atsa_ddm_estimate`, which also returns the frequency (Im b1) and amplitude
+(|2 P0 / G|) at the window centre and the residual of the unused third DDM
+equation (`misfit`). With `ddm_center` set, `ddm_refine` in the frame worker
+replaces a peak's reassigned frequency and window-gain amplitude with these
+when the peak is modulated (at least 0.25 Np of amplitude change or 0.5 bins
+of glide across the window, by its own slopes), the misfit scaled by
+win_size/1024 is at most 5e-3 (no second component within about 3 bins), the
+frequency moves at most half a bin and the amplitude at most 2x. Slopes are
+computed as before. Touches `atsa.h` and `tracker.c`; apply after
+`qatsh-atsa-stage-api.patch`.
+
+Why opt-in: per frame it removes biases of up to 3.4 Hz (6 cents) and 3.8 dB
+on chirps and decays (`tests/estimator_crb_bench.c`), but on the six sounds
+of `tests/autotune_loss_ranking_bench.cpp` the end-to-end effect is small and
+mixed: partial error improves on most settings for the harmonic tone, bell,
+wide-vibrato voice and plucked string, and worsens slightly on the semitone
+dyad (+0.01, 37/48 settings), and the breathy flute gains 0.6% spurious
+energy. See `docs/STATUS.md` (2026-11-27).
+
+```sh
+./scripts/apply_qatsh_ddm_center.sh apply
+./scripts/apply_qatsh_ddm_center.sh status
+```
+
+CMake requires it by default (marker `ATSA_DDM_MISFIT`).
+
+## `qatsh-atsa-assign-tracker.patch`
+
+**Opt-in** (`ANARGS.tracker_mode = 1`, plugin
+`AnalysisParams::assignmentTracker`; default output byte-identical). Adds
+`atsa_track_frames_assign` (`peak-tracking.c`), dispatched from
+`atsa_track_frames`: per frame, gated track-peak pairs are split into
+clusters and each cluster is solved exactly (Hungarian). The cost is the
+squared mismatch of the linear-chirp prediction from both peaks' DDM slopes
+(in units of the greedy search half-width, freq_dev/2), plus 0.25 x squared
+slope-corrected amplitude change over 12 dB, plus 0.3 per skipped frame; a
+pair is made only if it costs less than leaving both ends free (1.0). Tracks
+sleep through up to track_len missed frames. Tracks whose whole span is at
+most min_seg_len frames with mean SMR below min_seg_SMR are dropped (what
+trim_partials would zero anyway), which keeps the dense store from growing
+with every spurious peak. Output keeps the greedy matcher's zero-amplitude
+birth, death and gap entries. After Neri & Depalle (DAFx 2018); the
+CRB-calibrated cost and the whole-file min-cost flow are not implemented.
+Touches `atsa.h`, `tracker.c` and `peak-tracking.c`; apply after
+`qatsh-atsa-ddm-center.patch`. Checked with AddressSanitizer and UBSan.
+
+Why opt-in: on `tests/tracker_bench.c` it beats the greedy matcher in every
+damaged scenario (crossing glides keep identity; spurious absorption 13-42%
+-> 0-5.5%), but end to end (`autotune_loss_ranking_bench --assign-tracker`)
+it turns noise into many short clean tracks that survive trimming: the
+breathy flute (5 partials) goes from 408 to 930 partials and its noise error
+worsens on 44 of 48 settings. On tonal sounds partial counts move toward the
+truth (vibrato voice 31 -> 15 for 15 harmonics). A track-level sinusoid test
+is the missing piece. See `docs/STATUS.md` (2026-11-27).
+
+```sh
+./scripts/apply_qatsh_assign_tracker.sh apply
+./scripts/apply_qatsh_assign_tracker.sh status
+```
+
+CMake requires it by default (marker `ATSA_ASSIGN_TRACKER`).
+
+## `qatsh-atsa-track-test.patch`
+
+**Opt-in** (`ANARGS.track_test = 1`, plugin `AnalysisParams::trackTest`,
+ANALYSIS toggle "Track sinusoid test"; default output byte-identical). Adds
+`atsa_track_test`, run by `tracker()` after `optimize_sound` and before the
+residual is computed: a partial whose mean power is more than 25 dB below the
+strongest partial's and whose frequency does not follow its own DDM slopes
+(RMS frame-to-frame mismatch above 0.1 bins, or no two consecutive sounding
+frames) has its amplitude and SMR zeroed, so its energy is modelled by the
+residual. The first version used mean SMR < 52 dB as the weakness condition;
+ATSA's SMR is partly absolute, and at -20 dB input that version removed real
+partials (plucked string partial error +0.13), so it was replaced by the
+relative-power condition. Results from `autotune_loss_ranking_bench
+--track-test --gain-db {10,0,-20}`: breathy flute better on 48/48 settings at
+0 and +10 dB (median -0.082 / -0.094), neutral at -20 dB; sounds with faint
+noise unchanged at 0 and -20 dB but their noise error rises at +10 dB
+(median +0.002 to +0.019). Touches `atsa.h` and `tracker.c`; apply after
+`qatsh-atsa-assign-tracker.patch`. Checked with AddressSanitizer and UBSan.
+
+```sh
+./scripts/apply_qatsh_track_test.sh apply
+./scripts/apply_qatsh_track_test.sh status
+```
+
+CMake requires it by default (marker `ATSA_TRACK_TEST`).
+
+## `qatsh-atsa-peak-floor.patch`
+
+**Opt-in** (`ANARGS.peak_floor = 1` estimates only; `ANARGS.floor_gate_db > 0`
+also gates; plugin `AnalysisParams::peakFloorGateDb`, not saved in state, no
+UI; default output byte-identical). Adds `ATS_PEAK.nfloor`, the local noise
+floor at each peak as an amplitude (0 = unknown), from `atsa_peak_floor`:
+the 25% quantile of bin power over half-overlapping blocks of 64 window bins,
+divided by the same quantile of an exponential variable (the distribution of
+a noise bin's power), interpolated in the log domain to the peak's frequency.
+
+Where main lobes overlap no noise bin is visible and the quantile reads the
+partials (48 dB high for equal harmonics 4 window bins apart, 50 dB above the
+noise). The magnitudes do not show it, so the block is tested on phase: a
+local maximum is coherent when the reassigned frequencies one window bin
+either side agree with its own within 0.2 window bins (3.5% of noise maxima,
+99% of resolved partials 30 dB up), and a block whose coherent maxima cover
+half of it has no floor. `tracker()` then extends that across frames
+(`floor_persist_gate`): a block flagged in two frames within 0.1 s has no
+floor in the frames between, because the per-frame test misses about half
+the frames once partials are under 4 window bins apart or gliding. Without
+that step a 10 dB gate deleted real partials on short windows (wide-vibrato
+voice 0.195 -> 0.889 at lowest 120 Hz, 2 cycles). The gate drops peaks less
+than `floor_gate_db` above their floor before tracking and re-evaluates SMR
+for the frame; peaks with no floor are kept.
+
+Also fixes an upstream over-read in `atsa_track_frames` that the gate made
+reachable: a frame's `n_peaks` was the running track count, which exceeds the
+array length when a peak-less frame comes before the track list exists.
+
+The floor is interpolated between block centres linearly in log power
+against log frequency and continued below the first centre (slope held
+between 0 and -2.5), which is exact for power-law noise; linear-in-frequency
+interpolation left 27% of red-noise energy in partials under a 12 dB gate
+(now 1.0%; white 0.03%, pink 0.35%).
+
+Limits, all measured in `tests/noise_track_bench.c`: partials closer than
+about 3.5 window bins are not recognised, so the floor can be read from them;
+harmonics gliding more than half their spacing inside one window are treated
+as noise. Touches `atsa.h`, `peak-detection.c` and `tracker.c`; apply after
+`qatsh-atsa-track-test.patch`. Checked with AddressSanitizer and UBSan.
+
+```sh
+./scripts/apply_qatsh_peak_floor.sh apply
+./scripts/apply_qatsh_peak_floor.sh status
+```
+
+CMake requires it by default (marker `ATSA_PEAK_FLOOR`).
+
+## `qatsh-atsa-track-lr.patch`
+
+**Opt-in** (`ANARGS.track_test = 2`, `ANARGS.track_alpha`; plugin
+`AnalysisParams::trackLikelihoodTest` / `trackTestAlpha`, not saved in state,
+no UI; default output byte-identical). Adds `atsa_track_test_lr`, a
+track-level noise test with a stated error rate, and implies the floor
+estimate of `qatsh-atsa-peak-floor.patch`. `tracker()` keeps the per-peak
+floor in a side array (it is not part of `ATS_SOUND`) and runs the test
+between `fill_sound_gaps` and `trim_partials`.
+
+For every sounding segment, each frame with a floor adds
+z = -ln S0((amp / nfloor)^2), where S0 is the measured probability that a
+noise peak stands that far above its estimated floor (tables in `tracker.c`:
+one for peaks in general, one for the peak nearest a given frequency, used
+for the greedy matcher), conditioned on the lowest-magnitude threshold. The
+sum over L frames is Gamma(L, 1) under the noise hypothesis; sum and L are
+divided by a frame-overlap factor. The segment is removed when the tail
+probability exceeds `track_alpha` (default 0.001). Segments with a floor on
+fewer than half their frames use the `atsa_track_test` rule. An optional
+`ANARGS.track_stat_cb` receives one `ATSA_TRACK_STAT` per segment.
+
+Measured (`tests/noise_track_bench.c` F and G, `autotune_loss_ranking_bench
+--track-lr`): noise segments kept at alpha 0.1%: 0.01-0.18% (white, hops to a
+quarter window), up to 0.4% on coloured noise, 0.3-2% at half-window hop; a
+sinusoid 8 dB above the floor is kept from 250 ms; breathy flute better on
+48/48 settings (best 0.139 -> 0.085) and better than `atsa_track_test` on
+44/48. Not included: a doublet fit for segments labelled unresolved.
+Touches `atsa.h` and `tracker.c`; apply after
+`qatsh-atsa-peak-floor.patch`. Checked with AddressSanitizer and UBSan.
+
+```sh
+./scripts/apply_qatsh_track_lr.sh apply
+./scripts/apply_qatsh_track_lr.sh status
+```
+
+CMake requires it by default (marker `ATSA_TRACK_LR`).
+
+## `qatsh-atsa-cluster-fit.patch`
+
+**Opt-in** (`ANARGS.cluster_fit = 1`, plugin `AnalysisParams::clusterFit`,
+not saved in state, no UI; default output byte-identical). Adds
+`atsa_cluster_fit` and its kernel tables (`atsa_cluster_table_new`): peaks
+closer than 3.5 window bins and within 40 dB of each other (2 to 6 of them)
+are re-estimated by a joint linear least-squares fit of the spectrum around
+them, each component modelled as c e^{jwt}(1 + gamma t); the frequency is
+moved by Im gamma and the fit repeated to convergence. Frequency, amplitude,
+phase and amplitude slope of the group are replaced only if it converges
+with a relative residual under 3e-4, no frequency moves more than 0.75 bins,
+no amplitude changes by more than 8 dB and the components stay 1.5 bins
+apart. `tracker()` runs it after the DDM, per window in multi-resolution
+analysis, for Blackman-Harris and Nuttall windows only (the fitted band is
+cut 2 bins past the group, which needs negligible side lobes).
+
+Measured (`tests/cluster_fit_bench.c`): a steady pair 2.5 bins apart goes
+from 0.21 bins and 0.50 dB of error to 0.0005 bins and 0.003 dB; the weaker
+of a pair 12 dB apart at 2 bins from 0.48 bins and 3.2 dB to 0.002 bins and
+0.012 dB; fast chirps are refused. End to end the semitone dyad improves on
+42 of 48 settings and no other bench sound changes by more than 0.003. It
+does not split a merged peak. Touches `atsa.h`, `peak-detection.c` and
+`tracker.c`; apply after `qatsh-atsa-track-lr.patch`. Checked with
+AddressSanitizer and UBSan.
+
+```sh
+./scripts/apply_qatsh_cluster_fit.sh apply
+./scripts/apply_qatsh_cluster_fit.sh status
+```
+
+CMake requires it by default (marker `ATSA_CLUSTER_FIT`).
+
+## `qatsh-atsa-doublet-split.patch`
+
+**Opt-in** (`ANARGS.doublet_split = 1`, plugin `AnalysisParams::doubletSplit`,
+not saved in state, no UI). Adds `atsa_doublet_split` and a third kernel
+table (transform of tau^2 * window): a lone peak is replaced by two steady
+components when a one-component fit with linear modulation leaves a residual
+above 3e-4, a two-component Gauss-Newton fit converges below 3e-4, and that
+residual is under a tenth of both the linear and the quadratic one-component
+residuals; the pair must be 0.7 to 2.5 bins apart and within 20 dB. Measured
+in `tests/cluster_fit_bench.c` and `docs/STATUS.md`. Touches `atsa.h`,
+`peak-detection.c` and `tracker.c`; apply after
+`qatsh-atsa-cluster-fit.patch`.
+
+Checked with AddressSanitizer and UBSan.
+
+```sh
+./scripts/apply_qatsh_doublet_split.sh apply
+./scripts/apply_qatsh_doublet_split.sh status
+```
+
+CMake requires it by default (marker `ATSA_DOUBLET_SPLIT`).
+
+## `qatsh-atsa-resid-floor.patch`
+
+**Opt-in** (`ANARGS.resid_floor = 1`, plugin `AnalysisParams::residFloor`,
+not saved in state, no UI; read only when `peak_floor`, `floor_gate_db` or
+`track_test = 2` is in use, Blackman-Harris and Nuttall windows). Adds
+`atsa_resid_floor`, `atsa_cluster_table_resid` and
+`atsa_floor_block_centre`: per frame, the coherent peaks get one complex
+amplitude each by a joint least-squares fit at their estimated frequencies
+(with a modulation kernel of order 8 where the DDM slopes are significant),
+the fit is subtracted, each bin's residual power is divided by the share of
+noise the fit leaves there, and the block floor is the 25% quantile of the
+usable bins. A block where the remaining detected peaks explain all but 5%
+of that residual holds partials closer than the coherence test can see and
+gets no floor; `tracker()` then treats it like a dense block, for the plain
+floor as well. `tracker()` gives the median over 0.1 s to the peaks that
+have no floor of their own. Measured in `tests/noise_track_bench.c`
+section H and `docs/STATUS.md` (2026-11-28). Touches `atsa.h`,
+`peak-detection.c` and `tracker.c`; apply after
+`qatsh-atsa-doublet-split.patch`.
+
+Checked with AddressSanitizer and UBSan.
+
+```sh
+./scripts/apply_qatsh_resid_floor.sh apply
+./scripts/apply_qatsh_resid_floor.sh status
+```
+
+CMake requires it by default (marker `ATSA_RESID_FLOOR`).
+
+## `qatsh-atsa-residual-level.patch`
+
+**Always on; changes the level of every residual render** (the model and
+`.ats` files are unchanged). `ATSA_NOISE_VARIANCE` goes from 0.04 to 1/18.
+`residual_analysis` stores the one-sided energy of each band over a window
+of M samples, M P / 2 for a band of power P; synthesis plays a band as a
+sinusoid of amplitude `sqrt(E / (M * ATSA_NOISE_VARIANCE))` times `randi`
+(mean square 2/9), power `E / (9 M ATSA_NOISE_VARIANCE)`. With 0.04 that is
+P / 0.72: every residual band was 1.43 dB too loud. Measured before and
+after in `docs/STATUS.md` (2026-11-28). The constant is read by
+`synthesis.c`, `synthesis.atsh.c` and, in the plugin, the band-noise
+renderer, the morph renderer, the morph residual preview and the noisiness
+descriptor, so all of them move together by -1.43 dB. Touches `atsa.h`;
+apply after `qatsh-atsa-resid-floor.patch`.
+
+```sh
+./scripts/apply_qatsh_residual_level.sh apply
+./scripts/apply_qatsh_residual_level.sh status
+```
+
+CMake requires it by default (marker `ATSA_RESIDUAL_LEVEL`).

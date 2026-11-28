@@ -64,6 +64,7 @@ inline void applyLegacyStateToParameterStore(const LegacyState& ls, ParameterSto
     set("analysisMultiRes",             ls.analysis.multiRes ? 1.0f : 0.0f);
     // v22; older chunks keep the registry defaults held by LegacyState.
     set("analysisReverseTracking",      ls.analysis.reverseTracking ? 1.0f : 0.0f);
+    set("analysisTrackTest",            ls.analysis.trackTest ? 1.0f : 0.0f);
     set("analysisClampResidual",        ls.analysis.clampResidual ? 1.0f : 0.0f);
     set("residualDensity",              static_cast<float>(ls.synth.residualDensity));
     set("animationShimmerDb",           static_cast<float>(ls.synth.animationShimmerDb));

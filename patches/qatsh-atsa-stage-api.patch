@@ -1,0 +1,279 @@
+--- a/src/atsa/atsa.h
++++ b/src/atsa/atsa.h
+@@ -462,6 +462,29 @@
+  */
+ ATS_PEAK *update_tracks (ATS_PEAK *tracks, int *tracks_size, int track_len, int frame_n, ATS_FRAME *ana_frames, double last_peak_cont);
+ 
++/* ATSA_STAGE_API: the analysis stages tracker() runs, callable on their own so
++ * a test bench can drive the production estimators and matcher directly.
++ *
++ * atsa_make_dwindow: central-difference derivative of `window` (per sample,
++ * one-sided at the ends), as used for reassignment and DDM. Caller frees.
++ *
++ * atsa_ddm_slopes: order-2 Distribution Derivative Method on one windowed
++ * segment `samps` (win_size samples, window centre at sample n_c, partial
++ * near f0 Hz): writes the chirp rate (Hz/s) and amplitude log-slope
++ * (nepers/s).
++ *
++ * atsa_track_frames: links per-frame peak lists into tracks with
++ * update_tracks/peak_tracking, using anargs->track_len, last_peak_cont,
++ * freq_dev and SMR_cont. frame_peaks[f] (frame_npeaks[f] peaks, SMR already
++ * evaluated) is taken over and ends up in ana_frames[f].peaks with track ids
++ * set; ana_frames[f].time is not touched. Returns the number of tracks. */
++double *atsa_make_dwindow(const double *window, int win_size);
++void atsa_ddm_slopes(const double *samps, const double *window, const double *dwindow,
++                     int win_size, int srate, double f0, double n_c,
++                     double *frq_slope, double *amp_slope);
++int atsa_track_frames(ANARGS *anargs, ATS_PEAK **frame_peaks, const int *frame_npeaks,
++                      ATS_FRAME *ana_frames);
++
+ /* save-load-sound.c */
+ 
+ /* ats_save
+--- a/src/atsa/tracker.c
++++ b/src/atsa/tracker.c
+@@ -23,11 +23,28 @@
+ 
+ /* private function prototypes */
+ int compute_frames(ANARGS *anargs);
+-/* ATSA_DDM_SLOPES: order-2 Distribution Derivative Method slope estimator */
+-static void ddm_slopes(const double *samps, const double *window, const double *dwindow,
+-                       int win_size, int srate, double f0, double n_c,
+-                       double *frq_slope, double *amp_slope);
++/* ATSA_STAGE_API: ddm_slopes is the public atsa_ddm_slopes (see atsa.h) */
++#define ddm_slopes atsa_ddm_slopes
+ 
++/* atsa_make_dwindow
++ * =================
++ * ATSA_STAGE_API: central-difference derivative of the analysis window
++ * (per-sample, one-sided at the ends); the 1/T factor is folded into the
++ * sr/2pi scale in reassign_frq. Used for frequency reassignment and DDM.
++ */
++double *atsa_make_dwindow(const double *window, int win_size)
++{
++  int k;
++  double *dwindow = (double *)malloc(win_size * sizeof(double));
++  for (k=0; k<win_size; k++) {
++    double hp = window[(k+1 < win_size) ? k+1 : k];
++    double hm = window[(k-1 >= 0) ? k-1 : k];
++    double span = (k+1 < win_size && k-1 >= 0) ? 0.5 : 1.0;
++    dwindow[k] = (hp - hm) * span;
++  }
++  return dwindow;
++}
++
+ /* ddm_slopes
+  * ==========
+  * ATSA_DDM_SLOPES: estimate the within-frame frequency slope (chirp, Hz/s) and
+@@ -39,9 +56,9 @@
+  * (tests/estimator_accuracy_test.c): 0.01% chirp-rate error on a linear chirp,
+  * exact AM-slope recovery. Inner products use the textbook -j convention
+  * (self-contained; independent of qatsh's +j fft). */
+-static void ddm_slopes(const double *samps, const double *window, const double *dwindow,
+-                       int win_size, int srate, double f0, double n_c,
+-                       double *frq_slope, double *amp_slope)
++void ddm_slopes(const double *samps, const double *window, const double *dwindow,
++                int win_size, int srate, double f0, double n_c,
++                double *frq_slope, double *amp_slope)
+ {
+   int n;
+   double w0 = TWOPI * f0 / (double)srate;
+@@ -85,6 +102,74 @@
+   }
+ }
+ 
++/* atsa_track_frames
++ * =================
++ * ATSA_STAGE_API: Phase B of tracker(), the serial, order-dependent peak
++ * matcher, moved here unchanged so it can be driven on synthetic peak lists.
++ * See atsa.h for the contract.
++ */
++int atsa_track_frames(ANARGS *anargs, ATS_PEAK **frame_peaks, const int *frame_npeaks,
++                      ATS_FRAME *ana_frames)
++{
++  int frame_n, k, peaks_size, tracks_size = 0, n_partials = 0;
++  ATS_PEAK *peaks, *tracks = NULL, cpy_peak;
++  ATS_FRAME *unmatched_peaks = NULL;
++  for (frame_n=0; frame_n<anargs->frames; frame_n++) {
++    peaks = frame_peaks[frame_n];
++    peaks_size = frame_npeaks[frame_n];
++    if (peaks != NULL) {
++      if (frame_n) {
++	/* initialize or update tracks */
++	if ((tracks = update_tracks(tracks, &tracks_size, anargs->track_len, frame_n, ana_frames, anargs->last_peak_cont)) != NULL) {
++	  /* track peaks and get leftover */
++          qsort(tracks, tracks_size, sizeof(ATS_PEAK), peak_frq_inc);
++          unmatched_peaks = NULL;
++	  /* do peak matching */
++          unmatched_peaks = peak_tracking(tracks, tracks_size, peaks, &peaks_size,  anargs->freq_dev, 2.0 * anargs->SMR_cont, &n_partials);
++	  /* kill unmatched peaks from previous frame */
++          if(unmatched_peaks[0].peaks != NULL) {
++	    for(k=0; k<unmatched_peaks[0].n_peaks; k++) {
++	      cpy_peak = unmatched_peaks[0].peaks[k];
++	      cpy_peak.amp = cpy_peak.smr = 0.0;
++	      peaks = push_peak(&cpy_peak, peaks, &peaks_size);
++             }
++             free(unmatched_peaks[0].peaks);
++           }
++           /* give birth to peaks from new frame */
++           if(unmatched_peaks[1].peaks != NULL) {
++             for(k=0; k<unmatched_peaks[1].n_peaks; k++) {
++               tracks = push_peak(&unmatched_peaks[1].peaks[k], tracks, &tracks_size);
++               unmatched_peaks[1].peaks[k].amp = unmatched_peaks[1].peaks[k].smr = 0.0;
++               ana_frames[frame_n-1].peaks = push_peak(&unmatched_peaks[1].peaks[k], ana_frames[frame_n-1].peaks, &ana_frames[frame_n-1].n_peaks);
++             }
++             free(unmatched_peaks[1].peaks);
++           }
++         } else {
++           /* give number to all peaks */
++           qsort(peaks, peaks_size, sizeof(ATS_PEAK), peak_frq_inc);
++           for(k=0; k<peaks_size; k++) peaks[k].track = n_partials++;
++         }
++      } else {
++        /* give number to all peaks */
++        qsort(peaks, peaks_size, sizeof(ATS_PEAK), peak_frq_inc);
++        for(k=0; k<peaks_size; k++) peaks[k].track = n_partials++;
++      }
++      /* attach peaks to ana_frames */
++      ana_frames[frame_n].peaks = peaks;
++      ana_frames[frame_n].n_peaks = n_partials;
++      /* free memory */
++      free(unmatched_peaks);
++      unmatched_peaks = NULL;
++    } else {
++      /* if no peaks found, initialize empty frame */
++      ana_frames[frame_n].peaks = NULL;
++      ana_frames[frame_n].n_peaks = 0;
++    }
++  }
++  free(tracks);
++  return n_partials;
++}
++
+ /* int compute_frames(ANARGS *anargs)
+  * computes number of analysis frames from the user's parameters 
+  * returns the number of frames
+@@ -368,7 +453,7 @@
+ 		    double ***res, int* res_len)
+ {
+   int M_2, first_point, n_partials = 0;
+-  int frame_n, k, sflen, *win_samps, peaks_size, tracks_size = 0;
++  int frame_n, k, sflen, *win_samps;
+   int i, frame, i_tmp;
+   double *window, norm, sfdur, f_tmp;
+   double *dwindow; /* derivative of analysis window for freq reassignment */
+@@ -384,8 +469,7 @@
+   int *frame_npeaks = NULL;
+   /* declare structures and buffers */
+   ATS_SOUND *sound = NULL;
+-  ATS_PEAK *peaks, *tracks = NULL, cpy_peak;
+-  ATS_FRAME *ana_frames = NULL, *unmatched_peaks = NULL;
++  ATS_FRAME *ana_frames = NULL;
+ 
+   /* get sample rate and # of frames from file header */
+   anargs->srate = s_rate;
+@@ -531,13 +615,7 @@
+   /* ATSA_REASSIGN_FREQ: central-difference derivative of the analysis window
+      (per-sample); the 1/T factor is folded into the sr/2pi scale in
+      reassign_frq, used for derivative-window frequency reassignment */
+-  dwindow = (double *)malloc(anargs->win_size * sizeof(double));
+-  for (k=0; k<anargs->win_size; k++) {
+-    double hp = window[(k+1 < anargs->win_size) ? k+1 : k];
+-    double hm = window[(k-1 >= 0) ? k-1 : k];
+-    double span = (k+1 < anargs->win_size && k-1 >= 0) ? 0.5 : 1.0;
+-    dwindow[k] = (hp - hm) * span;
+-  }
++  dwindow = atsa_make_dwindow(window, anargs->win_size); /* ATSA_STAGE_API */
+   /* ATSA_QIFFT_AMP: precompute the window main-lobe gain table for window-gain
+      amplitude correction in peak_detection (installed before the frame loop) */
+   mlobe_gain = (double *)malloc(mlobe_res * sizeof(double));
+@@ -566,13 +644,7 @@
+   if (anargs->multi_res) {
+     lwindow = make_window(anargs->win_type, lwin_size);
+     lnorm = window_norm(lwindow, lwin_size);
+-    ldwindow = (double *)malloc(lwin_size * sizeof(double));
+-    for (k=0; k<lwin_size; k++) {
+-      double hp = lwindow[(k+1 < lwin_size) ? k+1 : k];
+-      double hm = lwindow[(k-1 >= 0) ? k-1 : k];
+-      double span = (k+1 < lwin_size && k-1 >= 0) ? 0.5 : 1.0;
+-      ldwindow[k] = (hp - hm) * span;
+-    }
++    ldwindow = atsa_make_dwindow(lwindow, lwin_size); /* ATSA_STAGE_API */
+     lmlobe_gain = (double *)malloc(mlobe_res * sizeof(double));
+     build_mainlobe_gain(lwindow, lwin_size, anargs->fft_size, lmlobe_gain, mlobe_res);
+     lM_2 = (int)floor(((double)lwin_size - 1) / 2);
+@@ -623,60 +695,12 @@
+ 
+   /* ATSA_PARALLEL: Phase B — serial, order-dependent peak tracking. Consumes the
+      per-frame peaks from Phase A in frame order; identical to the original serial
+-     tracking (SMR was already evaluated inside the stage). */
+-  for (frame_n=0; frame_n<anargs->frames; frame_n++) {
+-    peaks = frame_peaks[frame_n];
+-    peaks_size = frame_npeaks[frame_n];
+-    if (peaks != NULL) {
+-      if (frame_n) {
+-	/* initialize or update tracks */
+-	if ((tracks = update_tracks(tracks, &tracks_size, anargs->track_len, frame_n, ana_frames, anargs->last_peak_cont)) != NULL) {
+-	  /* track peaks and get leftover */
+-          qsort(tracks, tracks_size, sizeof(ATS_PEAK), peak_frq_inc);
+-          unmatched_peaks = NULL;
+-	  /* do peak matching */
+-          unmatched_peaks = peak_tracking(tracks, tracks_size, peaks, &peaks_size,  anargs->freq_dev, 2.0 * anargs->SMR_cont, &n_partials);
+-	  /* kill unmatched peaks from previous frame */
+-          if(unmatched_peaks[0].peaks != NULL) {
+-	    for(k=0; k<unmatched_peaks[0].n_peaks; k++) {
+-	      cpy_peak = unmatched_peaks[0].peaks[k];
+-	      cpy_peak.amp = cpy_peak.smr = 0.0;
+-	      peaks = push_peak(&cpy_peak, peaks, &peaks_size);
+-             }
+-             free(unmatched_peaks[0].peaks);
+-           }
+-           /* give birth to peaks from new frame */
+-           if(unmatched_peaks[1].peaks != NULL) {
+-             for(k=0; k<unmatched_peaks[1].n_peaks; k++) {
+-               tracks = push_peak(&unmatched_peaks[1].peaks[k], tracks, &tracks_size);
+-               unmatched_peaks[1].peaks[k].amp = unmatched_peaks[1].peaks[k].smr = 0.0;
+-               ana_frames[frame_n-1].peaks = push_peak(&unmatched_peaks[1].peaks[k], ana_frames[frame_n-1].peaks, &ana_frames[frame_n-1].n_peaks);
+-             }
+-             free(unmatched_peaks[1].peaks);
+-           }
+-         } else {
+-           /* give number to all peaks */
+-           qsort(peaks, peaks_size, sizeof(ATS_PEAK), peak_frq_inc);
+-           for(k=0; k<peaks_size; k++) peaks[k].track = n_partials++;
+-         }
+-      } else {
+-        /* give number to all peaks */
+-        qsort(peaks, peaks_size, sizeof(ATS_PEAK), peak_frq_inc);
+-        for(k=0; k<peaks_size; k++) peaks[k].track = n_partials++;
+-      }
+-      /* attach peaks to ana_frames */
+-      ana_frames[frame_n].peaks = peaks;
+-      ana_frames[frame_n].n_peaks = n_partials;
+-      ana_frames[frame_n].time = (double)(win_samps[frame_n] - anargs->first_smp) / (double)anargs->srate;
+-      /* free memory */
+-      free(unmatched_peaks);
+-    } else {
+-      /* if no peaks found, initialize empty frame */
+-      ana_frames[frame_n].peaks = NULL;
+-      ana_frames[frame_n].n_peaks = 0;
+-      ana_frames[frame_n].time = (double)(win_samps[frame_n] - anargs->first_smp) / (double)anargs->srate;
+-    }
+- }
++     tracking (SMR was already evaluated inside the stage).
++     ATSA_STAGE_API: the matcher lives in atsa_track_frames; frame times are
++     set here because tracking never reads them. */
++  n_partials = atsa_track_frames(anargs, frame_peaks, frame_npeaks, ana_frames);
++  for (frame_n=0; frame_n<anargs->frames; frame_n++)
++    ana_frames[frame_n].time = (double)(win_samps[frame_n] - anargs->first_smp) / (double)anargs->srate;
+   /* free up some memory */
+   /* ATSA_QIFFT_AMP: uninstall and free the main-lobe gain table */
+   set_mainlobe_gain(NULL, 0);
+@@ -693,7 +717,6 @@
+     free(lwindow);
+     free(lmlobe_gain);
+   }
+-  free(tracks);
+ 
+   /* init sound */
+   if (anargs->progress_cb != NULL) anargs->progress_cb(anargs->progress_user, 0.78);

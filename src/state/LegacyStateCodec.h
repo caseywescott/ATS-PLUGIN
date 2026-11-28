@@ -115,12 +115,13 @@ struct LegacyState
     // smearnov.weightTransientness and morphOnsetAlignedWarp are serialized
     // from v22; older chunks keep the registry defaults.
     bool morphOnsetAlignedWarp = false;
+    // v23: analysis.trackTest (ATSA_TRACK_TEST, docs/STATUS.md 2026-11-27).
 };
 
 class LegacyStateCodec
 {
 public:
-    static constexpr std::uint32_t kCurrentVersion = 22;
+    static constexpr std::uint32_t kCurrentVersion = 23;
     static constexpr std::uint32_t kMinimumReadableVersion = 2;
 
     [[nodiscard]] static std::vector<std::byte> encode(const LegacyState& state,

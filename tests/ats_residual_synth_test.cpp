@@ -156,7 +156,11 @@ int main()
     const auto model = makeModel();
     const auto* s = model.get();
     const double reference = ats::bandReferenceRms(kEnergy, kWindow);
-    assert(std::abs(reference - std::sqrt(kEnergy / (kWindow * 0.04)) / 3.0) < 1.0e-12);
+    assert(std::abs(reference - std::sqrt(kEnergy / (kWindow * ATSA_NOISE_VARIANCE)) / 3.0) < 1.0e-12);
+    // ATSA_RESIDUAL_LEVEL: band_energy is the one-sided energy of a window of
+    // kWindow samples, so a band of RMS r is stored as kWindow r^2 / 2 and
+    // must play back at r.
+    assert(std::abs(reference - std::sqrt(2.0 * kEnergy / kWindow)) < 1.0e-12);
 
     const int densities[] = { 1, 4, 16 };
     std::vector<double> fluctuation, leakage, flatness;

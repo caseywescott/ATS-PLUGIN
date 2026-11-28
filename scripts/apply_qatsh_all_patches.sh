@@ -26,6 +26,8 @@ perf_patches=(
   residual_pow2 scratch synth_state residual_only_time_axis
   cubic_phase_overflow vdsp_setup_atomic
   partial_free_bands trim_segment_average
+  nuttall_window stage_api ddm_center assign_tracker track_test peak_floor
+  track_lr cluster_fit doublet_split resid_floor residual_level
 )
 
 apply_one() {

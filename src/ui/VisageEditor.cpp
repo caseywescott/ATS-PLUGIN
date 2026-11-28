@@ -1101,15 +1101,17 @@ public:
                         chrome.selectionLabel.width - 8.0f, chrome.selectionLabel.height);
         }
 
-        drawCurveEditor(canvas, tokens, timeline, session.transport.normalizedPlayhead);
+        drawCurveEditor(canvas, tokens, timeline, well, session.transport.normalizedPlayhead);
     }
 
     // SESSION timeline (spec §8.2): a node editor for the morph curve and the
     // render-time automation curves, with DETECT / APPLY on the header row.
-    void drawCurveEditor(visage::Canvas& canvas, const ThemeTokens& tokens, UiRect timeline, float playhead)
+    void drawCurveEditor(visage::Canvas& canvas, const ThemeTokens& tokens, UiRect timeline, UiRect well,
+                         float playhead)
     {
-        const auto layout = curveEditorLayout(timeline);
-        curveEditor_.setPlot(layout.plot);
+        if (timeline.height <= 0.0f)
+            return;
+        const auto layout = curveLaneLayout(timeline, well);
         const visage::Font buttonFont(ThemeFont::cheekButton, visage::fonts::Lato_Regular_ttf);
         const visage::Font axisFont(8.5f, visage::fonts::Lato_Regular_ttf);
 
@@ -1141,9 +1143,12 @@ public:
             return curveEditor_.toScreen({ x, range.diagonal ? range.minY + x * (range.maxY - range.minY)
                                                              : range.identity });
         };
+        const auto viewStart = curveEditor_.viewStart();
+        const auto viewSpan = curveEditor_.viewEnd() - viewStart;
         for (int dash = 0; dash < 24; dash += 2)
         {
-            const auto a = identityAt(dash / 24.0f), b = identityAt((dash + 1) / 24.0f);
+            const auto a = identityAt(viewStart + viewSpan * dash / 24.0f);
+            const auto b = identityAt(viewStart + viewSpan * (dash + 1) / 24.0f);
             canvas.segment(a.x, a.y, b.x, b.y, 1.0f, false);
         }
         // Axis range labels.
@@ -1159,14 +1164,18 @@ public:
         for (int i = 0; i <= 4; ++i)
         {
             const auto x = plot.x + plot.width * i / 4.0f;
-            std::snprintf(text, sizeof text, duration > 0.0f ? "%.1fs" : "%.0f%%",
-                          duration > 0.0f ? duration * i / 4.0 : 25.0 * i);
+            const auto t = viewStart + viewSpan * i / 4.0f;
+            std::snprintf(text, sizeof text, duration > 0.0f ? (viewSpan < 0.2f ? "%.2fs" : "%.1fs") : "%.0f%%",
+                          duration > 0.0f ? duration * t : 100.0 * t);
             canvas.text(text, axisFont, i == 0 ? visage::Font::kLeft : i == 4 ? visage::Font::kRight
                                                                                : visage::Font::kCenter,
                         i == 0 ? x : i == 4 ? x - 40.0f : x - 20.0f, layout.seek.y, 40.0f, layout.seek.height);
         }
 
-        // The curve, its fill (MORPH) and points.
+        // The curve, its fill (MORPH) and points, clipped to the plot: with
+        // the spectrum zoomed in, the curve runs past both edges.
+        canvas.saveState();
+        canvas.trimClampBounds(plot.x - 4.0f, plot.y - 4.0f, plot.width + 8.0f, plot.height + 8.0f);
         const auto& points = curveEditor_.points();
         if (!points.empty())
         {
@@ -1192,9 +1201,14 @@ public:
                 canvas.circle(p.x - 3.5f, p.y - 3.5f, 7.0f);
             }
         }
-        // Playhead.
-        canvas.setColor((tokens.textPrimary.argb & 0x00ffffffu) | 0xb0000000u);
-        canvas.rectangle(plot.x + plot.width * std::clamp(playhead, 0.0f, 1.0f), plot.y, 1.0f, plot.height);
+        // Playhead, on the same time axis as the spectrum's.
+        const auto playheadX = curveEditor_.screenX(std::clamp(playhead, 0.0f, 1.0f));
+        if (playheadX >= plot.x - 0.5f && playheadX <= plot.x + plot.width + 0.5f)
+        {
+            canvas.setColor((tokens.textPrimary.argb & 0x00ffffffu) | 0xb0000000u);
+            canvas.rectangle(playheadX, plot.y, 1.0f, plot.height);
+        }
+        canvas.restoreState();
         // Drag readout: "{t}s  {value}".
         const auto readout = curveEditor_.readout(duration);
         if (!readout.empty())
@@ -1213,6 +1227,30 @@ public:
         std::array<UiRect, 4> tabs {};
         UiRect reset {}, bounce {}, detect {}, apply {}, plot {}, seek {};
     };
+
+    // The timeline docked under the spectrum: its plot takes the spectrum
+    // plot's x extent and its visible time range, so a point sits under the
+    // partials at the same moment and the lane zooms and scrolls with them.
+    // Paint, hit tests and the wheel all come through here.
+    [[nodiscard]] CurveEditorLayout curveLaneLayout(UiRect timeline, UiRect well)
+    {
+        const auto& nav = shell_.spectrum().navigation();
+        curveEditor_.setView(nav.timeStart, nav.timeEnd);
+        auto layout = curveEditorLayout(timeline);
+        const auto spectrumPlot = SpectrumRenderer::getPlotBounds(well, spectrumSnapshot_);
+        const auto left = std::max(spectrumPlot.x, timeline.x + 42.0f);
+        const auto right = std::min(spectrumPlot.x + spectrumPlot.width, timeline.x + timeline.width - 6.0f);
+        if (right - left > 40.0f)
+        {
+            layout.plot.x = left;
+            layout.plot.width = right - left;
+            layout.seek.x = left;
+            layout.seek.width = layout.plot.width;
+        }
+        curveEditor_.setPlot(layout.plot);
+        curveLanePlot_ = layout.plot;
+        return layout;
+    }
 
     // Every timeline rect is derived here so paint and hit tests agree.
     [[nodiscard]] static CurveEditorLayout curveEditorLayout(UiRect timeline) noexcept
@@ -1310,15 +1348,30 @@ public:
     }
 
     // Menu ids: 1..7 pick a view on the current source, 11..13 pick a source
-    // and keep the view (falling back to Trace + Residual where it is missing).
+    // and keep the view (falling back to Trace + Residual where it is missing),
+    // and (s + 1) * 100 + m + 1 picks view m on source s (the nested menu).
     static constexpr int kMenuModeBase = 1;
     static constexpr int kMenuSourceBase = 11;
+    static constexpr int kMenuNestedBase = 100;
+
+    // The in-window popup does not draw select(), so the active row carries
+    // a bullet in its label instead (as the AUDIO menu does).
+    [[nodiscard]] static std::string markedLabel(std::string_view label, bool active)
+    { return (active ? "\xE2\x80\xA2  " : "    ") + std::string(label); }
 
     void selectSpectrumMenuOption(int optionId)
     {
         const auto source = SpectrumInteractionModel::sourceIndex(shell_.spectrum().source());
         const auto mode = static_cast<int>(shell_.spectrum().mode());
-        if (optionId >= kMenuSourceBase && optionId < kMenuSourceBase + 3)
+        if (optionId > kMenuNestedBase)
+        {
+            const auto wantedSource = optionId / kMenuNestedBase - 1;
+            const auto wantedMode = optionId % kMenuNestedBase - 1;
+            if (wantedSource >= 0 && wantedSource < 3 && wantedMode >= 0
+                && wantedMode < static_cast<int>(SpectrumChromeLayout::kModeButtonCount))
+                (void) applySpectrumView(wantedSource, wantedMode);
+        }
+        else if (optionId >= kMenuSourceBase && optionId < kMenuSourceBase + 3)
         {
             const auto wanted = optionId - kMenuSourceBase;
             if (!applySpectrumView(wanted, mode))
@@ -1355,24 +1408,32 @@ public:
     {
         const auto current = SpectrumInteractionModel::sourceIndex(shell_.spectrum().source());
         for (int source = 0; source < 3; ++source)
-            popup.addOption(kMenuSourceBase + source, spectrumSourceLabel(source, capabilities))
+            popup.addOption(kMenuSourceBase + source,
+                            markedLabel(spectrumSourceLabel(source, capabilities), source == current))
                 .enable(spectrumSourceEnabled(source, capabilities))
                 .select(source == current);
     }
 
-    // Narrow wells: every view, then the sources, in one flat list.  (Views
-    // used to sit in a submenu per source, which was hard to reach.)
+    // Narrow wells: a conventional nested menu, one submenu per source
+    // (Current, A, B) listing the seven views. The active source and view
+    // carry a bullet; a source with nothing loaded is greyed out.
     void showSpectrumModeMenu(visage::Point origin)
     {
         visage::PopupMenu popup("Spectrum view");
         const auto capabilities = spectrumCapabilities();
-        const auto source = SpectrumInteractionModel::sourceIndex(shell_.spectrum().source());
-        for (const auto& item : shell_.spectrum().menu(capabilities))
-            popup.addOption(kMenuModeBase + item.id, std::string(item.label))
-                .enable(spectrumModeEnabled(source, static_cast<int>(item.mode), capabilities))
-                .select(item.mode == shell_.spectrum().mode());
-        popup.addBreak();
-        addSpectrumSourceOptions(popup, capabilities);
+        const auto current = SpectrumInteractionModel::sourceIndex(shell_.spectrum().source());
+        const auto currentMode = shell_.spectrum().mode();
+        for (int source = 0; source < 3; ++source)
+        {
+            const auto sourceEnabled = spectrumSourceEnabled(source, capabilities);
+            visage::PopupMenu submenu(markedLabel(spectrumSourceLabel(source, capabilities), source == current));
+            for (const auto& item : shell_.spectrum().menu(capabilities))
+                submenu.addOption(kMenuNestedBase * (source + 1) + item.id + 1,
+                                  markedLabel(item.label, source == current && item.mode == currentMode))
+                    .enable(spectrumModeEnabled(source, static_cast<int>(item.mode), capabilities));
+            submenu.enable(sourceEnabled);
+            popup.addSubMenu(std::move(submenu));
+        }
         showSpectrumPopup(std::move(popup), origin);
     }
 
@@ -1895,7 +1956,9 @@ public:
             requestKeyboardFocus();
             return true;
         }
-        const auto layout = curveEditorLayout(timeline);
+        if (timeline.height <= 0.0f)
+            return false;
+        const auto layout = curveLaneLayout(timeline, well);
         if (pointInRect(point, layout.detect))
         {
             emitAction(DetectSmearnovAction {});
@@ -1929,14 +1992,11 @@ public:
         }
         if (pointInRect(point, layout.seek))
         {
-            const auto normalized = std::clamp(
-                layout.seek.width > 0.0f ? (point.x - layout.seek.x) / layout.seek.width : 0.0f, 0.0f, 1.0f);
-            shell_.session().setPlayhead(normalized);
+            shell_.session().setPlayhead(curveEditor_.timeAt(point.x));
             emitAction(shell_.session().seekAction());
             redraw();
             return true;
         }
-        curveEditor_.setPlot(layout.plot);
         // Shift-click a MORPH point: cycle the easing of the segment it starts.
         if (shift && curveEditor_.cycleShape({ point.x, point.y }))
         {
@@ -2248,6 +2308,22 @@ public:
         (void) precise;
         shell_.spectrum().setGeometry(well);
         const auto plot = shell_.spectrum().interactionPlotBounds();
+        // Over the timeline lane the wheel works the shared time axis only:
+        // the point moves to the same x inside the spectrum plot and the
+        // gesture becomes its time-only form (shift).
+        if (pointInRect(point, curveLanePlot_)
+            && !SpectrumGeometry::isIsometricDisplayMode(shell_.spectrum().mode())
+            && plot.width > 0.0f && plot.height > 0.0f)
+        {
+            point = visage::Point(std::clamp(point.x, plot.x, plot.x + plot.width), plot.y + plot.height * 0.5f);
+            shift = true;
+            alt = false;
+            if (!command)
+            {
+                deltaX = std::abs(deltaX) >= std::abs(deltaY) ? deltaX : deltaY;
+                deltaY = 0.0f;
+            }
+        }
         if (!pointInRect(point, plot))
             return false;
         if (deltaX == 0.0f && deltaY == 0.0f)
@@ -2591,6 +2667,7 @@ private:
     std::unique_ptr<AtsPageContainer> pageContainer_;
     SpectrumSelectionPanel* selectionPanelRaw_ = nullptr;
     CurveEditorModel curveEditor_;
+    UiRect curveLanePlot_ {}; // last painted timeline plot (wheel routing)
     float curveDurationSeconds_ = 0.0f;
     bool curvePressAdded_ = false;
     AtsPageContainer* pageContainerRaw_ = nullptr;

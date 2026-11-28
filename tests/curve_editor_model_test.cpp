@@ -95,6 +95,26 @@ int main()
     assert((flat == std::vector<float> { 0.0f, 1.0f, 0.5f, -3.0f }));
     assert(CurveEditorModel::unflatten(flat).size() == 2);
 
+    // A zoomed view (the spectrum's visible time range): the plot spans
+    // 0.25..0.75, so x maps through it both ways and a click lands at the
+    // time under the cursor, not at the plot fraction.
+    model.setTab(CurveTab::pitch);
+    model.setPoints(CurveTab::pitch, {});
+    model.setView(0.25f, 0.75f);
+    assert(std::abs(model.toScreen({ 0.5f, 0.0f }).x - 300.0f) < 1.0e-3f);
+    assert(std::abs(model.toScreen({ 0.25f, 0.0f }).x - 100.0f) < 1.0e-3f);
+    assert(std::abs(model.fromScreen({ 200.0f, 100.0f }).x - 0.375f) < 1.0e-4f);
+    assert(std::abs(model.timeAt(500.0f) - 0.75f) < 1.0e-4f);
+    assert(model.press({ 200.0f, 100.0f }, false));
+    model.release();
+    assert(model.points().size() == 1 && std::abs(model.points()[0].x - 0.375f) < 1.0e-4f);
+    // A point outside the window is off the plot and cannot be hit.
+    model.setPoints(CurveTab::pitch, { { 0.9f, 0.0f } });
+    assert(model.toScreen(model.points()[0]).x > 500.0f);
+    assert(model.hit({ 499.0f, 100.0f }) < 0);
+    model.setView(0.0f, 1.0f);
+    assert(std::abs(model.toScreen({ 0.5f, 0.0f }).x - 300.0f) < 1.0e-3f);
+
     std::cout << "curve_editor_model_test: ok\n";
     return 0;
 }

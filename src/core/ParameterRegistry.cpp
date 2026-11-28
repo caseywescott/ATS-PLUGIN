@@ -167,7 +167,10 @@ std::vector<D> build()
         f("vibratoRate", "Vibrato rate scale", 0.25f, 4, 1, 0.001f, 0.5f),
         b("transposeCharacter", "Keep character when transposing", false),
         f("transposeTiltDbPerOct", "Transpose tilt (dB/oct per octave)", -6, 6, -3, 0.01f),
-        b("morphOnsetAlignedWarp", "Morph onset-aligned time warp (Hatch)", false)
+        b("morphOnsetAlignedWarp", "Morph onset-aligned time warp (Hatch)", false),
+        // Track-level sinusoid test (ATSA_TRACK_TEST, 2026-11-27). Appended so
+        // existing host parameter IDs keep their positions.
+        b("analysisTrackTest", "Track sinusoid test", false)
     });
     return d;
 }

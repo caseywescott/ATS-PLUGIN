@@ -191,6 +191,48 @@ int main()
                     + parsimony(result.value.history.back().partials));
     }
 
+    // Gaussian-process search: within budget, never worse than the start,
+    // the fundamental guard holds, the same seed gives the same run, and
+    // every step records the evaluation that produced it.
+    {
+        ats::AutoTuneRequest request;
+        request.samples = x.data();
+        request.sampleCount = x.size();
+        request.sampleRate = kSampleRate;
+        request.budget = 12;
+        request.search = ats::AutoTuneSearch::GaussianProcess;
+        request.seed = 7;
+        ats::CancellationToken live;
+        double lastProgress = 0.0;
+        const auto result = ats::AnalysisAutoTune::run({ 5 }, live, request,
+            [&lastProgress](double value) { lastProgress = value; });
+        REQUIRE(result.status == ats::JobResult<ats::AutoTuneResult>::Status::success);
+        REQUIRE(result.value.evaluations >= 8 && result.value.evaluations <= request.budget);
+        REQUIRE(result.value.loss <= result.value.initialLoss);
+        REQUIRE(result.value.parameters.lowest_freq <= 220.0);
+        REQUIRE(result.value.parameters.lowest_freq < result.value.parameters.highest_freq);
+        REQUIRE(result.value.parameters.win_cycles >= 1 && result.value.parameters.win_cycles <= 8);
+        REQUIRE(std::abs(lastProgress - 1.0) < 1.0e-9);
+        REQUIRE(!result.value.history.empty() && result.value.history.front().evaluation == 1);
+        for (std::size_t i = 1; i < result.value.history.size(); ++i)
+        {
+            REQUIRE(result.value.history[i].evaluation > result.value.history[i - 1].evaluation);
+            REQUIRE(result.value.history[i].evaluation <= request.budget);
+            REQUIRE(result.value.history[i].loss < result.value.history[i - 1].loss);
+        }
+        const auto again = ats::AnalysisAutoTune::run({ 6 }, live, request);
+        REQUIRE(again.value.loss == result.value.loss);
+        REQUIRE(again.value.parameters.lowest_freq == result.value.parameters.lowest_freq);
+        REQUIRE(again.value.parameters.win_cycles == result.value.parameters.win_cycles);
+        std::cout << "gp search: loss " << result.value.initialLoss << " -> " << result.value.loss << " in "
+                  << result.value.evaluations << " evaluations\n";
+
+        ats::CancellationToken cancelled;
+        cancelled.cancel();
+        REQUIRE(ats::AnalysisAutoTune::run({ 7 }, cancelled, request).status
+                == ats::JobResult<ats::AutoTuneResult>::Status::cancelled);
+    }
+
     // Cancellation and invalid input.
     {
         ats::AutoTuneRequest request;

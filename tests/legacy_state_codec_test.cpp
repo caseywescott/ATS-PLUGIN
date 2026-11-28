@@ -49,6 +49,8 @@ int main()
     source.synth.transposeTiltDbPerOct = -2.5;
     source.smearnov.weightTransientness = 0.6;
     source.morphOnsetAlignedWarp = true;
+    // v23 track-level sinusoid test.
+    source.analysis.trackTest = true;
 
     for (std::uint32_t version = 2; version <= ats::LegacyStateCodec::kCurrentVersion; ++version)
     {
@@ -87,6 +89,7 @@ int main()
             assert(decoded->timbreBrightnessDb == 0.0 && decoded->timbreTiltDbPerOct == 0.0 &&
                    decoded->timbreNoiseBalance == 0.5);
         }
+        assert(decoded->analysis.trackTest == (version >= 23)); // default off before v23
         if (version >= 21)
             assert(decoded->morphTimelinePoints == source.morphTimelinePoints);
         else
@@ -165,5 +168,5 @@ int main()
     for (unsigned byte = 0; byte < sizeof(nanBits); ++byte)
         corrupt[outputTrimOffset + byte] = static_cast<std::byte>(nanBits >> (byte * 8));
     assert(!ats::LegacyStateCodec::decode(corrupt.data(), corrupt.size()));
-    std::cout << "legacy_state_codec_test: ATSP v2-v22 payload round-trip ok\n";
+    std::cout << "legacy_state_codec_test: ATSP v2-v23 payload round-trip ok\n";
 }

@@ -10,7 +10,7 @@ This repository integrates software from several upstream projects. **This is no
 
 ### Local ATSA modifications
 
-The build applies 24 patches from `patches/` to Qatsh upstream commit
+The build applies 35 patches from `patches/` to Qatsh upstream commit
 `5515648358ffaa8d863b3f2507e03a4943d79667` (`scripts/apply_qatsh_all_patches.sh`,
 manifest `tests/architecture/qatsh_patch_manifest.json`). Modified ATSA sources
 remain under their original license; ship the patch set with any source

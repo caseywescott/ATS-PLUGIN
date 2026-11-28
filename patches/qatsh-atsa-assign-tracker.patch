@@ -1,0 +1,350 @@
+--- a/src/atsa/atsa.h
++++ b/src/atsa/atsa.h
+@@ -156,6 +156,9 @@
+      0 (default, and what a zeroed ANARGS gives) keeps the reassigned
+      frequency and window-gain amplitude, bit-identical to before. */
+   int ddm_center;
++  /* ATSA_ASSIGN_TRACKER: 0 (default) greedy matcher; 1 slope-aware optimal
++     assignment (atsa_track_frames_assign in peak-tracking.c). */
++  int tracker_mode;
+   /* parameters computed from command line */
+   int first_smp;
+   int cycle_smp;
+@@ -502,6 +505,11 @@
+                      double *frq_slope, double *amp_slope);
+ int atsa_track_frames(ANARGS *anargs, ATS_PEAK **frame_peaks, const int *frame_npeaks,
+                       ATS_FRAME *ana_frames);
++/* ATSA_ASSIGN_TRACKER: the assignment matcher on its own (same contract as
++   atsa_track_frames; also reads anargs->hop_smp and srate for the slope
++   prediction). atsa_track_frames calls it when tracker_mode == 1. */
++int atsa_track_frames_assign(ANARGS *anargs, ATS_PEAK **frame_peaks, const int *frame_npeaks,
++                             ATS_FRAME *ana_frames);
+ 
+ /* save-load-sound.c */
+ 
+--- a/src/atsa/tracker.c
++++ b/src/atsa/tracker.c
+@@ -203,6 +203,8 @@
+   int frame_n, k, peaks_size, tracks_size = 0, n_partials = 0;
+   ATS_PEAK *peaks, *tracks = NULL, cpy_peak;
+   ATS_FRAME *unmatched_peaks = NULL;
++  if (anargs->tracker_mode == 1) /* ATSA_ASSIGN_TRACKER */
++    return atsa_track_frames_assign(anargs, frame_peaks, frame_npeaks, ana_frames);
+   for (frame_n=0; frame_n<anargs->frames; frame_n++) {
+     peaks = frame_peaks[frame_n];
+     peaks_size = frame_npeaks[frame_n];
+--- a/src/atsa/peak-tracking.c
++++ b/src/atsa/peak-tracking.c
+@@ -229,4 +229,312 @@
+       tracks = push_peak(&ana_frames[frame_n-1].peaks[g], tracks, tracks_size);
+ 
+   return(tracks);
++}
++
++/* ===================================================================== */
++/* ATSA_ASSIGN_TRACKER: slope-aware optimal assignment matcher            */
++/* ===================================================================== */
++/*
++ * Opt-in alternative to the greedy matcher (ANARGS.tracker_mode = 1), after
++ * Neri & Depalle (DAFx 2018): each frame's peaks are assigned to live tracks
++ * by minimum total cost instead of track by track, and the cost uses the
++ * within-frame slopes the DDM measures, so crossing glides keep their
++ * identity and weak spurious peaks do not displace a partial.
++ *
++ * Cost of continuing track p (last real peak at frame f_p) with peak q at
++ * frame f_q = f_p + g, dt = g * hop seconds:
++ *   frequency  u_f = [(f_q - f_p) - (s_p + s_q) dt / 2] / (freq_dev/2 * fbar)
++ *              (mismatch of the linear-chirp prediction, in units of the
++ *              greedy matcher's search half-width; |u_f| > 1 is not a
++ *              candidate)
++ *   amplitude  u_a = [(L_q - L_p) - 8.686 (m_p + m_q) dt / 2] / ATSA_ASSIGN_AMP_DB
++ *              (L in dB, m the amplitude log-slope in nepers/s)
++ *   cost       u_f^2 + ATSA_ASSIGN_AMP_W u_a^2 + ATSA_ASSIGN_GAP_W (g - 1)
++ * A pair is a candidate only if its cost is below ATSA_ASSIGN_MAX_COST;
++ * leaving a track or a peak unmatched costs half of that, so a pair is made
++ * exactly when it is cheaper than leaving both ends free. Tracks sleep through
++ * up to track_len missed frames before they die. Gated candidates split the frame
++ * into small independent clusters (union-find), each solved exactly with the
++ * Hungarian algorithm.
++ *
++ * Unmatched peaks start new tracks, so every spurious peak becomes a short
++ * track, and the dense partials x frames store would grow with them. A track
++ * whose whole span is at most min_seg_len frames with mean SMR below
++ * min_seg_SMR is removed here, with its peaks: trim_partials would zero it in
++ * optimize_sound anyway (gap filling cannot lengthen it past min_seg_len).
++ *
++ * Output follows the greedy matcher's conventions: real peaks keep their
++ * arrays with track ids set; a zero-amplitude copy is added in the frame
++ * before a birth and after a death, and in the frames of a bridged gap (with
++ * linearly interpolated frequency), so optimize_sound and the sound store
++ * see the same structure.
++ */
++#define ATSA_ASSIGN_AMP_DB  12.0
++#define ATSA_ASSIGN_AMP_W   0.25
++#define ATSA_ASSIGN_GAP_W   0.3
++#define ATSA_ASSIGN_MAX_COST 1.0
++#define ATSA_ASSIGN_INF     1.0e9
++
++typedef struct {
++  ATS_PEAK last;   /* last real peak */
++  int last_frame;
++  int first_frame;
++} AssignTrack;
++
++static double assign_db(double a) { return 20.0 * log10(a > 1e-12 ? a : 1e-12); }
++
++static double assign_cost(const ATS_PEAK *p, const ATS_PEAK *q, int gap, double hop_s, double frq_dev)
++{
++  double dt = gap * hop_s;
++  double fbar = 0.5 * (p->frq + q->frq);
++  double half = 0.5 * frq_dev * fbar;
++  double uf, ua;
++  if (!(half > 0.0)) return ATSA_ASSIGN_INF;
++  uf = ((q->frq - p->frq) - 0.5 * (p->frq_slope + q->frq_slope) * dt) / half;
++  if (fabs(uf) > 1.0) return ATSA_ASSIGN_INF;
++  ua = ((assign_db(q->amp) - assign_db(p->amp))
++        - 8.685889638 * 0.5 * (p->amp_slope + q->amp_slope) * dt) / ATSA_ASSIGN_AMP_DB;
++  return uf * uf + ATSA_ASSIGN_AMP_W * ua * ua + ATSA_ASSIGN_GAP_W * (gap - 1);
++}
++
++/* Hungarian algorithm (shortest augmenting path with potentials) on an
++ * n x n cost matrix a (row-major); writes the column assigned to each row. */
++static void assign_hungarian(const double *a, int n, int *row_to_col)
++{
++  double *u = (double *)calloc((size_t)n + 1, sizeof(double));
++  double *v = (double *)calloc((size_t)n + 1, sizeof(double));
++  double *minv = (double *)malloc(((size_t)n + 1) * sizeof(double));
++  int *p = (int *)calloc((size_t)n + 1, sizeof(int));
++  int *way = (int *)calloc((size_t)n + 1, sizeof(int));
++  char *used = (char *)malloc((size_t)n + 1);
++  int i, j;
++  for (i = 1; i <= n; i++) {
++    int j0 = 0;
++    p[0] = i;
++    for (j = 0; j <= n; j++) { minv[j] = 1e300; used[j] = 0; }
++    do {
++      int i0 = p[j0], j1 = 0;
++      double delta = 1e300;
++      used[j0] = 1;
++      for (j = 1; j <= n; j++) if (!used[j]) {
++        double cur = a[(size_t)(i0 - 1) * n + (j - 1)] - u[i0] - v[j];
++        if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
++        if (minv[j] < delta) { delta = minv[j]; j1 = j; }
++      }
++      for (j = 0; j <= n; j++) {
++        if (used[j]) { u[p[j]] += delta; v[j] -= delta; }
++        else minv[j] -= delta;
++      }
++      j0 = j1;
++    } while (p[j0] != 0);
++    do { int j1 = way[j0]; p[j0] = p[j1]; j0 = j1; } while (j0);
++  }
++  for (j = 1; j <= n; j++) if (p[j] > 0) row_to_col[p[j] - 1] = j - 1;
++  free(u); free(v); free(minv); free(p); free(way); free(used);
++}
++
++static int assign_find(int *parent, int x)
++{
++  while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
++  return x;
++}
++
++typedef struct { int t, q; double c; } AssignEdge;
++
++int atsa_track_frames_assign(ANARGS *anargs, ATS_PEAK **frame_peaks, const int *frame_npeaks,
++                             ATS_FRAME *ana_frames)
++{
++  int frames = anargs->frames, f, k;
++  int sleep = anargs->track_len > 0 ? anargs->track_len : 0;
++  double hop_s = (anargs->srate > 0 && anargs->hop_smp > 0)
++                 ? (double)anargs->hop_smp / (double)anargs->srate : 0.0;
++  int ntracks = 0, cap = 64;
++  AssignTrack *trk = (AssignTrack *)malloc((size_t)cap * sizeof(AssignTrack));
++  int *live = NULL, nlive = 0, live_cap = 0;
++
++  for (f = 0; f < frames; f++) {
++    ATS_PEAK *peaks = frame_peaks[f];
++    int np = peaks ? frame_npeaks[f] : 0;
++    AssignEdge *edges = NULL;
++    int ne = 0, ecap = 0, i, j;
++    int *parent, *assigned_q, *claimed;
++    ana_frames[f].peaks = peaks;
++    ana_frames[f].n_peaks = np;
++    if (np > 0) qsort(peaks, np, sizeof(ATS_PEAK), peak_frq_inc);
++    for (k = 0; k < np; k++) peaks[k].track = -1;
++
++    /* drop tracks that have slept too long */
++    for (i = 0, j = 0; i < nlive; i++)
++      if (f - trk[live[i]].last_frame <= sleep + 1) live[j++] = live[i];
++    nlive = j;
++
++    /* gated candidate pairs: binary search around the predicted frequency */
++    for (i = 0; i < nlive; i++) {
++      const AssignTrack *t = &trk[live[i]];
++      int gap = f - t->last_frame;
++      double pred = t->last.frq + t->last.frq_slope * gap * hop_s;
++      double half = 0.5 * anargs->freq_dev * pred;
++      int lo = 0, hi = np;
++      while (lo < hi) { int mid = (lo + hi) / 2; if (peaks[mid].frq < pred - 1.1 * half) lo = mid + 1; else hi = mid; }
++      for (k = lo; k < np && peaks[k].frq <= pred + 1.1 * half; k++) {
++        double c = assign_cost(&t->last, &peaks[k], gap, hop_s, anargs->freq_dev);
++        if (c < ATSA_ASSIGN_MAX_COST) {
++          if (ne == ecap) { ecap = ecap ? 2 * ecap : 64; edges = (AssignEdge *)realloc(edges, (size_t)ecap * sizeof(AssignEdge)); }
++          edges[ne].t = i; edges[ne].q = k; edges[ne].c = c; ne++;
++        }
++      }
++    }
++
++    /* clusters over tracks [0, nlive) and peaks [nlive, nlive + np) */
++    parent = (int *)malloc(((size_t)nlive + (size_t)np + 1) * sizeof(int));
++    for (i = 0; i < nlive + np; i++) parent[i] = i;
++    for (i = 0; i < ne; i++) {
++      int a = assign_find(parent, edges[i].t), b = assign_find(parent, nlive + edges[i].q);
++      if (a != b) parent[a] = b;
++    }
++    assigned_q = (int *)malloc(((size_t)nlive + 1) * sizeof(int));
++    for (i = 0; i < nlive; i++) assigned_q[i] = -1;
++    {
++      int *done = (int *)calloc((size_t)nlive + (size_t)np + 1, sizeof(int));
++      int *tl = (int *)malloc(((size_t)nlive + 1) * sizeof(int));
++      int *ql = (int *)malloc(((size_t)np + 1) * sizeof(int));
++      for (i = 0; i < ne; i++) {
++        int root = assign_find(parent, edges[i].t), nt = 0, nq = 0, n, a, b, e;
++        double *m;
++        int *r2c;
++        if (done[root]) continue;
++        done[root] = 1;
++        for (a = 0; a < nlive; a++) if (assign_find(parent, a) == root) tl[nt++] = a;
++        for (b = 0; b < np; b++) if (assign_find(parent, nlive + b) == root) ql[nq++] = b;
++        n = nt + nq;
++        /* [C | unmatched-track diagonal ; unmatched-peak diagonal | 0] */
++        m = (double *)malloc((size_t)n * (size_t)n * sizeof(double));
++        for (a = 0; a < n * n; a++) m[a] = ATSA_ASSIGN_INF;
++        for (a = 0; a < nt; a++) m[(size_t)a * n + nq + a] = 0.5 * ATSA_ASSIGN_MAX_COST;
++        for (b = 0; b < nq; b++) m[(size_t)(nt + b) * n + b] = 0.5 * ATSA_ASSIGN_MAX_COST;
++        for (a = nt; a < n; a++) for (b = nq; b < n; b++) m[(size_t)a * n + b] = 0.0;
++        for (e = 0; e < ne; e++) {
++          int ta = -1, qb = -1;
++          if (assign_find(parent, edges[e].t) != root) continue;
++          for (a = 0; a < nt; a++) if (tl[a] == edges[e].t) { ta = a; break; }
++          for (b = 0; b < nq; b++) if (ql[b] == edges[e].q) { qb = b; break; }
++          if (ta >= 0 && qb >= 0) m[(size_t)ta * n + qb] = edges[e].c;
++        }
++        r2c = (int *)malloc((size_t)n * sizeof(int));
++        assign_hungarian(m, n, r2c);
++        for (a = 0; a < nt; a++)
++          if (r2c[a] < nq && m[(size_t)a * n + r2c[a]] < ATSA_ASSIGN_INF)
++            assigned_q[tl[a]] = ql[r2c[a]];
++        free(r2c);
++        free(m);
++      }
++      free(done); free(tl); free(ql);
++    }
++
++    /* continue matched tracks; unmatched peaks start new tracks */
++    claimed = (int *)calloc((size_t)np + 1, sizeof(int));
++    for (i = 0; i < nlive; i++) {
++      int q = assigned_q[i];
++      if (q < 0) continue;
++      peaks[q].track = live[i];
++      trk[live[i]].last = peaks[q];
++      trk[live[i]].last_frame = f;
++      claimed[q] = 1;
++    }
++    for (k = 0; k < np; k++) {
++      if (claimed[k]) continue;
++      if (ntracks == cap) { cap *= 2; trk = (AssignTrack *)realloc(trk, (size_t)cap * sizeof(AssignTrack)); }
++      trk[ntracks].last = peaks[k];
++      trk[ntracks].last_frame = trk[ntracks].first_frame = f;
++      peaks[k].track = ntracks;
++      if (nlive == live_cap) { live_cap = live_cap ? 2 * live_cap : 64; live = (int *)realloc(live, (size_t)live_cap * sizeof(int)); }
++      live[nlive++] = ntracks;
++      ntracks++;
++    }
++    free(claimed);
++    free(assigned_q);
++    free(parent);
++    free(edges);
++  }
++
++  /* drop tracks trim_partials would remove, and renumber the rest */
++  if (anargs->min_seg_len >= 1 && ntracks > 0) {
++    int *count = (int *)calloc((size_t)ntracks, sizeof(int));
++    int *first = (int *)malloc((size_t)ntracks * sizeof(int));
++    int *lastf = (int *)malloc((size_t)ntracks * sizeof(int));
++    double *smr = (double *)calloc((size_t)ntracks, sizeof(double));
++    int *newid = (int *)malloc((size_t)ntracks * sizeof(int));
++    int t, kept = 0;
++    for (t = 0; t < ntracks; t++) { first[t] = frames; lastf[t] = -1; }
++    for (f = 0; f < frames; f++)
++      for (k = 0; k < ana_frames[f].n_peaks; k++) {
++        const ATS_PEAK *pk = &ana_frames[f].peaks[k];
++        if (pk->track < 0) continue;
++        t = pk->track;
++        count[t]++;
++        smr[t] += pk->smr;
++        if (f < first[t]) first[t] = f;
++        if (f > lastf[t]) lastf[t] = f;
++      }
++    for (t = 0; t < ntracks; t++) {
++      int span = lastf[t] - first[t] + 1;
++      int drop = count[t] > 0 && span <= anargs->min_seg_len
++                 && smr[t] / (double)count[t] < anargs->min_seg_SMR;
++      newid[t] = drop ? -1 : kept++;
++    }
++    for (f = 0; f < frames; f++) {
++      int n = 0;
++      for (k = 0; k < ana_frames[f].n_peaks; k++) {
++        ATS_PEAK pk = ana_frames[f].peaks[k];
++        if (pk.track < 0 || newid[pk.track] < 0) continue;
++        pk.track = newid[pk.track];
++        ana_frames[f].peaks[n++] = pk;
++      }
++      ana_frames[f].n_peaks = n;
++    }
++    ntracks = kept;
++    free(count); free(first); free(lastf); free(smr); free(newid);
++  }
++
++  /* zero-amplitude birth / death / gap entries, as the greedy matcher adds */
++  {
++    int *prev_frame = (int *)malloc(((size_t)ntracks + 1) * sizeof(int));
++    ATS_PEAK *prev_peak = (ATS_PEAK *)malloc(((size_t)ntracks + 1) * sizeof(ATS_PEAK));
++    int t, g;
++    for (t = 0; t < ntracks; t++) prev_frame[t] = -1;
++    for (f = 0; f < frames; f++) {
++      int n = ana_frames[f].n_peaks;
++      for (k = 0; k < n; k++) {
++        ATS_PEAK pk = ana_frames[f].peaks[k];
++        if (!(pk.amp > 0.0) || pk.track < 0) continue;
++        t = pk.track;
++        if (prev_frame[t] < 0) {
++          if (f > 0) {
++            ATS_PEAK z = pk; z.amp = z.smr = 0.0;
++            ana_frames[f-1].peaks = push_peak(&z, ana_frames[f-1].peaks, &ana_frames[f-1].n_peaks);
++          }
++        } else {
++          for (g = prev_frame[t] + 1; g < f; g++) {
++            ATS_PEAK z = prev_peak[t];
++            double w = (double)(g - prev_frame[t]) / (double)(f - prev_frame[t]);
++            z.frq = (1.0 - w) * prev_peak[t].frq + w * pk.frq;
++            z.amp = z.smr = 0.0;
++            ana_frames[g].peaks = push_peak(&z, ana_frames[g].peaks, &ana_frames[g].n_peaks);
++          }
++        }
++        prev_frame[t] = f;
++        prev_peak[t] = pk;
++      }
++    }
++    for (t = 0; t < ntracks; t++)
++      if (prev_frame[t] >= 0 && prev_frame[t] + 1 < frames) {
++        ATS_PEAK z = prev_peak[t]; z.amp = z.smr = 0.0;
++        ana_frames[prev_frame[t]+1].peaks = push_peak(&z, ana_frames[prev_frame[t]+1].peaks, &ana_frames[prev_frame[t]+1].n_peaks);
++      }
++    free(prev_frame);
++    free(prev_peak);
++  }
++  free(trk);
++  free(live);
++  return ntracks;
+ }

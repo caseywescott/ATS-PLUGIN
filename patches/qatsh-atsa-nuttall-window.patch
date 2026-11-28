@@ -1,0 +1,51 @@
+--- a/src/atsa/atsa.h
++++ b/src/atsa/atsa.h
+@@ -15,6 +15,12 @@
+ #define  BLACKMAN_H 1
+ #define  HANNING    2
+ #define  VONHANN    3
++/* ATSA_NUTTALL_WINDOW: Nuttall (1981) four-term window with a continuous first
++   derivative. Its endpoints are exactly zero, which the derivative-window
++   estimators (reassignment, DDM) assume when they drop the boundary term of
++   their integration by parts; Blackman-Harris stops at about 6e-5. */
++#define  NUTTALL    4
++#define  ATSA_WTYPE_MAX NUTTALL
+ 
+ /* analysis parameters */
+ 
+@@ -362,7 +368,7 @@
+  * ===========
+  * makes an analysis window, returns a pointer to it.
+  * win_type: window type, available types are:
+- * BLACKMAN, BLACKMAN_H, HAMMING and VONHANN
++ * BLACKMAN, BLACKMAN_H, HAMMING, VONHANN and NUTTALL
+  * win_size: window size
+  */
+ double *make_window(int win_type, int win_size);
+--- a/src/atsa/other-utils.c
++++ b/src/atsa/other-utils.c
+@@ -55,7 +55,10 @@
+       break;
+     case VONHANN:    //Von Hann ("hanning")
+       buffer[i]= 0.5 - 0.5*cos(arg*i);
+-      break;      
++      break;
++    case NUTTALL:    /* ATSA_NUTTALL_WINDOW: Nuttall 4-term, continuous 1st derivative */
++      buffer[i]= 0.355768 - 0.487396*cos(arg*i) + 0.144232*cos(arg*i*2.) - 0.012604*cos(arg*i*3.);
++      break;
+     }
+   }
+   return(buffer);
+--- a/src/atsa/tracker.c
++++ b/src/atsa/tracker.c
+@@ -429,8 +429,8 @@
+     anargs->win_cycles = ATSA_WCYCLES;
+   }
+   /* window type */
+-  if( !(anargs->win_type >= 0 && anargs->win_type <= 3) ){
+-    fprintf(stderr, "Warning: window type %d out of bounds, should be between 0 and 3, forced to default: %d\n", anargs->win_type, ATSA_WTYPE);
++  if( !(anargs->win_type >= 0 && anargs->win_type <= ATSA_WTYPE_MAX) ){ /* ATSA_NUTTALL_WINDOW */
++    fprintf(stderr, "Warning: window type %d out of bounds, should be between 0 and %d, forced to default: %d\n", anargs->win_type, ATSA_WTYPE_MAX, ATSA_WTYPE);
+     anargs->win_type = ATSA_WTYPE;
+   }
+   /* hop size */

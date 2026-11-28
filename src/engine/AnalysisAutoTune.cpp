@@ -1,8 +1,10 @@
 #include "AnalysisAutoTune.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <random>
 
 namespace ats
 {
@@ -23,18 +25,34 @@ std::vector<double> rmsNormalised(const double* x, std::size_t n)
     return out;
 }
 
-// |FFT| of Hann-windowed frames, hop n/4; frames x (n/2 + 1).
-std::vector<std::vector<double>> stftMagnitudes(const std::vector<double>& signal, int n)
+enum class Window
+{
+    Hann,
+    FlatTop,
+};
+
+// |FFT| of windowed frames; frames x (n/2 + 1).  Hop defaults to n/4.
+std::vector<std::vector<double>> stftMagnitudes(const std::vector<double>& signal, int n,
+                                                Window kind = Window::Hann, int hopSize = 0)
 {
     std::vector<double> x = signal;
     if (x.size() < static_cast<std::size_t>(n))
         x.resize(static_cast<std::size_t>(n), 0.0);
     std::vector<double> window(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i)
-        window[static_cast<std::size_t>(i)] = 0.5 - 0.5 * std::cos(2.0 * kPi * i / (n - 1));
+    {
+        const double a = 2.0 * kPi * i / (n - 1);
+        // Flat-top: symmetric five-term window (as MATLAB flattopwin); peak
+        // height varies by about 0.01 dB with the bin offset (Heinzel et al.
+        // 2002), so leakage does not modulate the loss.
+        window[static_cast<std::size_t>(i)] = kind == Window::Hann
+            ? 0.5 - 0.5 * std::cos(a)
+            : 0.21557895 - 0.41663158 * std::cos(a) + 0.277263158 * std::cos(2.0 * a)
+                - 0.083578947 * std::cos(3.0 * a) + 0.006947368 * std::cos(4.0 * a);
+    }
     std::vector<std::vector<double>> frames;
     std::vector<double> re(static_cast<std::size_t>(n)), im(static_cast<std::size_t>(n));
-    const auto hop = static_cast<std::size_t>(n / 4);
+    const auto hop = static_cast<std::size_t>(hopSize > 0 ? hopSize : n / 4);
     for (std::size_t start = 0; start + static_cast<std::size_t>(n) <= x.size(); start += hop)
     {
         for (int i = 0; i < n; ++i)
@@ -67,6 +85,7 @@ struct Evaluation
     double spectralLoss = std::numeric_limits<double>::infinity();
     double whiteness = 0.0;
     double tonality = 0.0;
+    double bandDivergence = 0.0;
     int partials = 0;
     /** Mean frequency of the lowest partial within kStrongPartialDb of the
         loudest partial's peak amplitude; 0 when the model has none. */
@@ -148,10 +167,18 @@ Evaluation evaluate(const AutoTuneRequest& request, AnalysisParams parameters,
                                   rendered.begin() + static_cast<std::ptrdiff_t>(written));
     result.spectralLoss = AnalysisAutoTune::spectralLoss(request.samples + first,
                                                          request.sampleCount - first,
-                                                         candidate.data(), candidate.size());
+                                                         candidate.data(), candidate.size(),
+                                                         request.lossVariant);
     result.loss = result.spectralLoss
         + AnalysisAutoTune::kParsimonyWeight * sound->partials
               / AnalysisAutoTune::kParsimonyReference;
+    if (request.bandDivergenceWeight > 0.0)
+    {
+        result.bandDivergence = AnalysisAutoTune::bandItakuraSaito(
+            request.samples + first, request.sampleCount - first, candidate.data(), candidate.size(),
+            request.sampleRate);
+        result.loss += request.bandDivergenceWeight * result.bandDivergence;
+    }
 
     // Residual terms: r = input - phase-locked partials-only resynthesis over
     // the same span (ATSA computes its own residual the same way).
@@ -180,6 +207,127 @@ Evaluation evaluate(const AutoTuneRequest& request, AnalysisParams parameters,
     return result;
 }
 
+// ---- Gaussian-process search (AutoTuneSearch::GaussianProcess) -------------
+
+using GpPoint = std::array<double, 4>;
+
+// Matern 5/2 with one length scale per coordinate.
+double gpKernel(const GpPoint& a, const GpPoint& b, const GpPoint& scale)
+{
+    double r2 = 0.0;
+    for (std::size_t d = 0; d < 4; ++d)
+    {
+        const double u = (a[d] - b[d]) / scale[d];
+        r2 += u * u;
+    }
+    const double r = std::sqrt(5.0 * r2);
+    return (1.0 + r + r * r / 3.0) * std::exp(-r);
+}
+
+// In-place Cholesky of the symmetric n x n matrix (lower triangle); false
+// when it is not positive definite.
+bool gpCholesky(std::vector<double>& a, std::size_t n)
+{
+    for (std::size_t j = 0; j < n; ++j)
+    {
+        double d = a[j * n + j];
+        for (std::size_t k = 0; k < j; ++k)
+            d -= a[j * n + k] * a[j * n + k];
+        if (!(d > 1.0e-12))
+            return false;
+        d = std::sqrt(d);
+        a[j * n + j] = d;
+        for (std::size_t i = j + 1; i < n; ++i)
+        {
+            double v = a[i * n + j];
+            for (std::size_t k = 0; k < j; ++k)
+                v -= a[i * n + k] * a[j * n + k];
+            a[i * n + j] = v / d;
+        }
+    }
+    return true;
+}
+
+void gpForward(const std::vector<double>& l, std::size_t n, std::vector<double>& b)
+{
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        double v = b[i];
+        for (std::size_t k = 0; k < i; ++k)
+            v -= l[i * n + k] * b[k];
+        b[i] = v / l[i * n + i];
+    }
+}
+
+void gpBackward(const std::vector<double>& l, std::size_t n, std::vector<double>& b)
+{
+    for (std::size_t i = n; i-- > 0;)
+    {
+        double v = b[i];
+        for (std::size_t k = i + 1; k < n; ++k)
+            v -= l[k * n + i] * b[k];
+        b[i] = v / l[i * n + i];
+    }
+}
+
+struct GpModel
+{
+    GpPoint scale { 0.5, 0.5, 0.5, 0.5 };
+    double nugget = 1.0e-4;
+    double variance = 1.0;   // profiled signal variance
+    std::vector<double> chol; // of K + nugget I
+    std::vector<double> alpha; // (K + nugget I)^-1 y
+    bool ok = false;
+};
+
+// Profiled log marginal likelihood of zero-mean data y under unit-variance
+// kernel K + nugget I, plus the log-normal prior on the length scales
+// (median 0.5 of the lattice range, sd 1 in the log).
+double gpFit(const std::vector<GpPoint>& x, const std::vector<double>& y, GpModel& m)
+{
+    const auto n = x.size();
+    m.chol.assign(n * n, 0.0);
+    for (std::size_t i = 0; i < n; ++i)
+        for (std::size_t j = 0; j <= i; ++j)
+            m.chol[i * n + j] = gpKernel(x[i], x[j], m.scale) + (i == j ? m.nugget : 0.0);
+    m.ok = gpCholesky(m.chol, n);
+    if (!m.ok)
+        return -std::numeric_limits<double>::infinity();
+    m.alpha = y;
+    gpForward(m.chol, n, m.alpha);
+    double quad = 0.0, logDet = 0.0;
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        quad += m.alpha[i] * m.alpha[i];
+        logDet += std::log(m.chol[i * n + i]);
+    }
+    gpBackward(m.chol, n, m.alpha);
+    m.variance = std::max(quad / static_cast<double>(n), 1.0e-12);
+    double prior = 0.0;
+    for (std::size_t d = 0; d < 4; ++d)
+    {
+        const double u = std::log(m.scale[d]) - std::log(0.5);
+        prior -= 0.5 * u * u;
+    }
+    return -0.5 * static_cast<double>(n) * std::log(m.variance) - logDet + prior;
+}
+
+double normalPdf(double z) { return std::exp(-0.5 * z * z) / std::sqrt(2.0 * kPi); }
+double normalCdf(double z) { return 0.5 * std::erfc(-z / std::sqrt(2.0)); }
+
+// Radical inverse of i in the given base (Halton sequence).
+double radicalInverse(unsigned i, unsigned base)
+{
+    double f = 1.0, r = 0.0;
+    while (i > 0)
+    {
+        f /= base;
+        r += f * (i % base);
+        i /= base;
+    }
+    return r;
+}
+
 AutoTuneStep toStep(const AnalysisParams& parameters, const Evaluation& evaluation)
 {
     AutoTuneStep step;
@@ -189,6 +337,7 @@ AutoTuneStep toStep(const AnalysisParams& parameters, const Evaluation& evaluati
     step.spectralLoss = evaluation.spectralLoss;
     step.whiteness = evaluation.whiteness;
     step.tonality = evaluation.tonality;
+    step.bandDivergence = evaluation.bandDivergence;
     return step;
 }
 } // namespace
@@ -331,7 +480,8 @@ double AnalysisAutoTune::residualTonality(const double* residual, std::size_t co
 }
 
 double AnalysisAutoTune::spectralLoss(const double* reference, std::size_t referenceCount,
-                                      const double* candidate, std::size_t candidateCount)
+                                      const double* candidate, std::size_t candidateCount,
+                                      SpectralLossVariant variant)
 {
     if (reference == nullptr || candidate == nullptr || referenceCount == 0 || candidateCount == 0)
         return std::numeric_limits<double>::infinity();
@@ -339,12 +489,14 @@ double AnalysisAutoTune::spectralLoss(const double* reference, std::size_t refer
     const auto a = rmsNormalised(reference, n);
     const auto b = rmsNormalised(candidate, n);
     double total = 0.0;
+    const bool compressed = variant == SpectralLossVariant::Compressed;
     for (const int size : { 512, 1024, 2048 })
     {
-        const auto sa = stftMagnitudes(a, size);
-        const auto sb = stftMagnitudes(b, size);
+        const auto window = compressed ? Window::FlatTop : Window::Hann;
+        const auto sa = stftMagnitudes(a, size, window);
+        const auto sb = stftMagnitudes(b, size, window);
         const auto count = std::min(sa.size(), sb.size());
-        double diff2 = 0.0, ref2 = 0.0, logL1 = 0.0;
+        double diff2 = 0.0, ref2 = 0.0, shape = 0.0;
         std::size_t cells = 0;
         for (std::size_t f = 0; f < count; ++f)
             for (std::size_t k = 0; k < sa[f].size(); ++k)
@@ -352,13 +504,86 @@ double AnalysisAutoTune::spectralLoss(const double* reference, std::size_t refer
                 const auto d = sa[f][k] - sb[f][k];
                 diff2 += d * d;
                 ref2 += sa[f][k] * sa[f][k];
-                logL1 += std::abs(std::log(sa[f][k] + kEps) - std::log(sb[f][k] + kEps));
+                if (compressed)
+                {
+                    const auto c = std::log1p(kCompressionGamma * sa[f][k])
+                        - std::log1p(kCompressionGamma * sb[f][k]);
+                    shape += c * c;
+                }
+                else
+                {
+                    shape += std::abs(std::log(sa[f][k] + kEps) - std::log(sb[f][k] + kEps));
+                }
                 ++cells;
             }
         total += std::sqrt(diff2) / (std::sqrt(ref2) + kEps)
-            + (cells > 0 ? logL1 / static_cast<double>(cells) : 0.0);
+            + (cells > 0 ? shape / static_cast<double>(cells) : 0.0);
     }
     return total;
+}
+
+double AnalysisAutoTune::bandItakuraSaito(const double* reference, std::size_t referenceCount,
+                                          const double* candidate, std::size_t candidateCount,
+                                          int sampleRate)
+{
+    if (reference == nullptr || candidate == nullptr || referenceCount == 0 || candidateCount == 0
+        || sampleRate <= 0)
+        return std::numeric_limits<double>::infinity();
+    const auto n = std::min(referenceCount, candidateCount);
+    const auto sa = stftMagnitudes(rmsNormalised(reference, n), kBandDivergenceFftSize, Window::Hann,
+                                   kBandDivergenceHop);
+    const auto sb = stftMagnitudes(rmsNormalised(candidate, n), kBandDivergenceFftSize, Window::Hann,
+                                   kBandDivergenceHop);
+    const auto frames = std::min(sa.size(), sb.size());
+    if (frames == 0)
+        return 0.0;
+    const int bins = kBandDivergenceFftSize / 2 + 1;
+    const double binHz = static_cast<double>(sampleRate) / kBandDivergenceFftSize;
+    constexpr int kBands = static_cast<int>(sizeof(kBandEdges) / sizeof(kBandEdges[0])) - 1;
+    int lo[kBands], hi[kBands];
+    for (int b = 0; b < kBands; ++b)
+    {
+        lo[b] = std::max(1, static_cast<int>(std::ceil(kBandEdges[b] / binHz)));
+        hi[b] = std::min(bins, static_cast<int>(std::ceil(kBandEdges[b + 1] / binHz)));
+    }
+    const auto bandPowers = [&](const std::vector<double>& mags, double* out) {
+        for (int b = 0; b < kBands; ++b)
+        {
+            double p = 0.0;
+            for (int k = lo[b]; k < hi[b]; ++k)
+                p += mags[static_cast<std::size_t>(k)] * mags[static_cast<std::size_t>(k)];
+            out[b] = p;
+        }
+    };
+    std::vector<double> pa(frames * kBands), pb(frames * kBands);
+    double mean = 0.0;
+    int counted = 0;
+    for (std::size_t f = 0; f < frames; ++f)
+    {
+        bandPowers(sa[f], &pa[f * kBands]);
+        bandPowers(sb[f], &pb[f * kBands]);
+        for (int b = 0; b < kBands; ++b)
+            if (hi[b] > lo[b])
+            {
+                mean += pa[f * kBands + static_cast<std::size_t>(b)];
+                ++counted;
+            }
+    }
+    mean = counted > 0 ? mean / counted : 0.0;
+    const double floor = std::max(kBandDivergenceFloor * mean, 1.0e-300);
+    double sum = 0.0, weight = 0.0;
+    for (std::size_t f = 0; f < frames; ++f)
+        for (int b = 0; b < kBands; ++b)
+        {
+            const int nu = hi[b] - lo[b];
+            if (nu <= 0)
+                continue;
+            const double r = std::max(pa[f * kBands + static_cast<std::size_t>(b)], floor)
+                / std::max(pb[f * kBands + static_cast<std::size_t>(b)], floor);
+            sum += nu * (r - std::log(r) - 1.0);
+            weight += nu;
+        }
+    return weight > 0.0 ? sum / weight : 0.0;
 }
 
 std::vector<AnalysisParams> AnalysisAutoTune::neighbours(const AnalysisParams& from, int sampleRate,
@@ -450,7 +675,9 @@ JobResult<AutoTuneResult> AnalysisAutoTune::run(JobGeneration generation,
         tuned.spectralLoss = evaluation.spectralLoss;
         tuned.whiteness = evaluation.whiteness;
         tuned.tonality = evaluation.tonality;
+        tuned.bandDivergence = evaluation.bandDivergence;
         tuned.history.push_back(toStep(parameters, evaluation));
+        tuned.history.back().evaluation = tuned.evaluations;
     };
     tuned.initialLoss = initial.loss;
     // Guard the starting model's fundamental (see the class comment).
@@ -458,6 +685,251 @@ JobResult<AutoTuneResult> AnalysisAutoTune::run(JobGeneration generation,
         ? std::max(request.start.lowest_freq, kFundamentalGuard * initial.lowestStrongPartialHz)
         : 0.0;
     accept(request.start, initial);
+
+    if (request.search == AutoTuneSearch::GaussianProcess)
+    {
+        // The lattice, as indices per setting; coordinates are log2 values
+        // scaled to [0, 1] over each setting's lattice range.
+        const auto nyquist = std::min(24000.0, 0.5 * request.sampleRate);
+        std::vector<double> lows, highs, cycles, hops { 0.125, 0.25, 0.5 };
+        const auto pushUnique = [](std::vector<double>& v, double value) {
+            for (const auto q : v)
+                if (std::abs(q - value) < 1.0e-9 * std::max(1.0, std::abs(value)))
+                    return;
+            v.push_back(value);
+        };
+        for (int k = -4; k <= 12; ++k)
+        {
+            const double f = request.start.lowest_freq * std::pow(2.0, 0.5 * k);
+            if (f < 1.0 || f > 2000.0)
+                continue;
+            if (tuned.lowestFrequencyCap > 0.0 && f > request.start.lowest_freq && f > tuned.lowestFrequencyCap)
+                continue;
+            pushUnique(lows, f);
+        }
+        for (const auto m : { 0.25, 0.375, 0.5, 0.75, 1.0, 1.5, 2.25 })
+        {
+            const double f = std::min(request.start.highest_freq * m, nyquist);
+            if (f >= 20.0)
+                pushUnique(highs, f);
+        }
+        for (int c = 1; c <= 8; ++c)
+            cycles.push_back(c);
+        pushUnique(lows, request.start.lowest_freq);
+        pushUnique(highs, request.start.highest_freq);
+        pushUnique(cycles, request.start.win_cycles);
+        pushUnique(hops, request.start.hop_size);
+        const std::array<const std::vector<double>*, 4> axes { &lows, &highs, &cycles, &hops };
+        std::array<double, 4> axisLo {}, axisSpan {};
+        for (std::size_t d = 0; d < 4; ++d)
+        {
+            double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+            for (const auto v : *axes[d])
+            {
+                lo = std::min(lo, std::log2(v));
+                hi = std::max(hi, std::log2(v));
+            }
+            axisLo[d] = lo;
+            axisSpan[d] = hi > lo ? hi - lo : 1.0;
+        }
+        struct Candidate
+        {
+            AnalysisParams parameters;
+            GpPoint x;
+            bool done = false;
+        };
+        std::vector<Candidate> candidates;
+        std::size_t startIndex = 0;
+        for (const auto lo : lows)
+            for (const auto hi : highs)
+                for (const auto cy : cycles)
+                    for (const auto hop : hops)
+                    {
+                        if (!(lo < hi))
+                            continue;
+                        Candidate c;
+                        c.parameters = request.start;
+                        c.parameters.lowest_freq = lo;
+                        c.parameters.highest_freq = hi;
+                        c.parameters.win_cycles = static_cast<int>(cy);
+                        c.parameters.hop_size = hop;
+                        const std::array<double, 4> raw { lo, hi, cy, hop };
+                        for (std::size_t d = 0; d < 4; ++d)
+                            c.x[d] = (std::log2(raw[d]) - axisLo[d]) / axisSpan[d];
+                        if (lo == request.start.lowest_freq && hi == request.start.highest_freq
+                            && static_cast<int>(cy) == request.start.win_cycles && hop == request.start.hop_size)
+                            startIndex = candidates.size();
+                        candidates.push_back(c);
+                    }
+        std::vector<GpPoint> xs;
+        std::vector<double> losses;
+        const auto record = [&](std::size_t index, const Evaluation& evaluation) {
+            candidates[index].done = true;
+            xs.push_back(candidates[index].x);
+            losses.push_back(evaluation.loss);
+        };
+        record(startIndex, initial);
+        // Returns false when the search must stop (cancelled).
+        const auto tryCandidate = [&](std::size_t index) -> bool {
+            const auto trial = evaluate(request, candidates[index].parameters, cancellation);
+            ++tuned.evaluations;
+            report(tuned.evaluations);
+            if (cancellation.isCancelled())
+                return false;
+            record(index, trial);
+            if (trial.loss < tuned.loss - kMinImprovement)
+                accept(candidates[index].parameters, trial);
+            return true;
+        };
+        const auto cancelled = [&]() {
+            result.status = JobResult<AutoTuneResult>::Status::cancelled;
+            result.error = { "cancelled", "auto-tune cancelled" };
+            return result;
+        };
+
+        // Initial design: Halton points with a seeded shift, snapped to the lattice.
+        std::mt19937 rng(request.seed);
+        std::uniform_real_distribution<double> unit(0.0, 1.0);
+        const std::array<double, 4> shift { unit(rng), unit(rng), unit(rng), unit(rng) };
+        const std::array<unsigned, 4> bases { 2, 3, 5, 7 };
+        for (unsigned i = 1; tuned.evaluations < std::min(budget, kGpInitialPoints) && i < 4096; ++i)
+        {
+            GpPoint u;
+            for (std::size_t d = 0; d < 4; ++d)
+            {
+                u[d] = radicalInverse(i, bases[d]) + shift[d];
+                u[d] -= std::floor(u[d]);
+            }
+            std::size_t nearest = candidates.size();
+            double nearestDistance = std::numeric_limits<double>::infinity();
+            for (std::size_t c = 0; c < candidates.size(); ++c)
+            {
+                if (candidates[c].done)
+                    continue;
+                double distance = 0.0;
+                for (std::size_t d = 0; d < 4; ++d)
+                    distance += (candidates[c].x[d] - u[d]) * (candidates[c].x[d] - u[d]);
+                if (distance < nearestDistance)
+                {
+                    nearestDistance = distance;
+                    nearest = c;
+                }
+            }
+            if (nearest == candidates.size())
+                break;
+            if (!tryCandidate(nearest))
+                return cancelled();
+        }
+
+        // The model-guided phase ends kGpPolishShare of the budget early; the
+        // rest goes to the coordinate descent below, from the best found,
+        // which steps off the lattice.
+        const int guided = std::max(std::min(budget, kGpInitialPoints),
+                                    budget - static_cast<int>(kGpPolishShare * budget));
+        GpModel model;
+        while (tuned.evaluations < guided)
+        {
+            // Scores for the model: failed settings count as the worst seen
+            // plus the spread, outliers are pulled in to 3 spreads above the
+            // median, then zero mean and unit variance.
+            std::vector<double> y = losses;
+            double worst = -std::numeric_limits<double>::infinity();
+            for (const auto v : y)
+                if (std::isfinite(v))
+                    worst = std::max(worst, v);
+            std::vector<double> finite;
+            for (const auto v : y)
+                if (std::isfinite(v))
+                    finite.push_back(v);
+            std::sort(finite.begin(), finite.end());
+            const double median = finite[finite.size() / 2];
+            const double spread = std::max(finite[(3 * finite.size()) / 4] - finite[finite.size() / 4], 1.0e-9);
+            for (auto& v : y)
+            {
+                if (!std::isfinite(v))
+                    v = worst + spread;
+                v = std::min(v, median + 3.0 * spread);
+            }
+            double mean = 0.0, var = 0.0;
+            for (const auto v : y)
+                mean += v;
+            mean /= static_cast<double>(y.size());
+            for (const auto v : y)
+                var += (v - mean) * (v - mean);
+            const double sd = std::sqrt(std::max(var / static_cast<double>(y.size()), 1.0e-18));
+            double best = std::numeric_limits<double>::infinity();
+            for (auto& v : y)
+            {
+                v = (v - mean) / sd;
+                best = std::min(best, v);
+            }
+
+            // Length scales and nugget: best of the previous fit and 64
+            // random draws, by penalised marginal likelihood.
+            GpModel bestModel = model;
+            double bestScore = gpFit(xs, y, bestModel);
+            for (int draw = 0; draw < 64; ++draw)
+            {
+                GpModel trial;
+                for (std::size_t d = 0; d < 4; ++d)
+                    trial.scale[d] = std::exp(std::log(0.05) + unit(rng) * (std::log(3.0) - std::log(0.05)));
+                trial.nugget = draw % 3 == 0 ? 1.0e-6 : (draw % 3 == 1 ? 1.0e-4 : 1.0e-2);
+                const double score = gpFit(xs, y, trial);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestModel = trial;
+                }
+            }
+            model = bestModel;
+
+            // Expected improvement over the candidates not yet evaluated;
+            // with no usable model, or none expected, the least explored one.
+            const auto n = xs.size();
+            std::size_t pick = candidates.size();
+            double pickValue = -1.0, pickVariance = -1.0;
+            std::size_t widest = candidates.size();
+            std::vector<double> k(n);
+            for (std::size_t c = 0; c < candidates.size(); ++c)
+            {
+                if (candidates[c].done)
+                    continue;
+                double mu = 0.0, variance = 1.0;
+                if (model.ok)
+                {
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        k[i] = gpKernel(candidates[c].x, xs[i], model.scale);
+                        mu += k[i] * model.alpha[i];
+                    }
+                    gpForward(model.chol, n, k);
+                    double reduction = 0.0;
+                    for (std::size_t i = 0; i < n; ++i)
+                        reduction += k[i] * k[i];
+                    variance = model.variance * std::max(1.0 + model.nugget - reduction, 1.0e-12);
+                }
+                const double sigma = std::sqrt(variance);
+                const double z = (best - mu) / sigma;
+                const double ei = (best - mu) * normalCdf(z) + sigma * normalPdf(z);
+                if (ei > pickValue)
+                {
+                    pickValue = ei;
+                    pick = c;
+                }
+                if (variance > pickVariance)
+                {
+                    pickVariance = variance;
+                    widest = c;
+                }
+            }
+            if (pick == candidates.size())
+                break; // lattice exhausted
+            if (!(pickValue > 1.0e-10))
+                pick = widest;
+            if (!tryCandidate(pick))
+                return cancelled();
+        }
+    }
 
     // Coordinate descent: sweep every neighbour of the current best, accept
     // each improvement immediately, repeat while a sweep improves.

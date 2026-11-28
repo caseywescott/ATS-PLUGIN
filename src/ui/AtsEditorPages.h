@@ -381,6 +381,7 @@ public:
             { PageRowKind::control,         17, nullptr,       26.0f, 0.0f, false, false },
             { PageRowKind::control,         18, nullptr,       26.0f, 0.0f, false, false },
             { PageRowKind::control,         19, nullptr,       26.0f, 0.0f, false, false },
+            { PageRowKind::control,         20, nullptr,       26.0f, 0.0f, false, false },
         };
         return rows;
     }
@@ -854,11 +855,6 @@ public:
         const auto topSlots = pageRowSlots(top, rightLayout.rowArea);
         paintPageRows(canvas, tokens, top, topSlots, controlName);
         paintRightCustomRows(canvas, tokens, top, topSlots);
-
-        const auto& bottom = rightBottomRows();
-        const auto bottomSlots = ThemeLayout::columnFromBottom(pageLayoutItems(bottom),
-                                                               rightLayout.content);
-        paintPageRows(canvas, tokens, bottom, bottomSlots, controlName);
     }
 
 private:
@@ -1172,8 +1168,9 @@ public:
         UiRect right {};
     };
 
-    // The spectrogram well, then the centre column's morph timeline and the
-    // §7.2 engine context panel taking whatever is left.  Public so
+    // The spectrogram well with the curve timeline docked under it in the
+    // same panel (so the two share a time axis), then the §7.2 engine context
+    // panel filling the centre column.  Public so
     // tests/page_column_layout_test can check the real geometry.
     struct CentreRects
     {
@@ -1182,18 +1179,20 @@ public:
         UiRect context {};
     };
 
-    // The spectrogram well fills its own panel, which spans the centre and
-    // right columns; the timeline and the engine context panel sit under it
-    // in the centre column.
+    // The spectrum panel spans the centre and right columns: the spectrogram
+    // well on top and the curve timeline under it at the same width, so the
+    // timeline's plot can line up with the spectrum's time axis.  The engine
+    // context panel takes the whole centre column.
     [[nodiscard]] static CentreRects centreRects(const SessionPanels& p) noexcept
     {
         CentreRects r;
-        r.well = spectrumWell(p.spectrum);
+        const auto inner = spectrumWell(p.spectrum);
+        const float laneH = std::clamp(inner.height - kMinSpectrumWellH - kTimelineGap, 0.0f, kTimelineH);
+        r.well = { inner.x, inner.y, inner.width,
+                   std::max(0.0f, inner.height - laneH - (laneH > 0.0f ? kTimelineGap : 0.0f)) };
+        r.timeline = { inner.x, inner.y + inner.height - laneH, inner.width, laneH };
         const auto c = ThemeLayout::panelContent(p.centre);
-        const float bottom = c.y + c.height;
-        r.timeline = { c.x, c.y, c.width, std::clamp(c.height, 0.0f, kTimelineH) };
-        const float afterTimeline = r.timeline.y + r.timeline.height + 14.0f;
-        r.context = { c.x, afterTimeline, c.width, std::max(0.0f, bottom - afterTimeline) };
+        r.context = { c.x, c.y, c.width, c.height };
         return r;
     }
 
@@ -1282,12 +1281,12 @@ private:
         return std::clamp(static_cast<int>((x - slot.x) / segW), 0, static_cast<int>(count) - 1);
     }
 
-    // Section 10.4's right column is anchored from both ends: the output group
-    // sits on the floor of the panel and everything else walks down from the
-    // top pad into whatever is left above it.
 public:
+    // The OUTPUT tab: output trim over the partials / residual gains.  It used
+    // to sit on the floor of the right panel under the other groups; as a tab
+    // it frees the height the curve timeline under the spectrogram needs.
     // Public so tests/page_column_layout_test can walk the real tables.
-    static const std::vector<PageRow>& rightBottomRows()
+    static const std::vector<PageRow>& rightOutputRows()
     {
         static const std::vector<PageRow> rows {
             { PageRowKind::control,        50, nullptr, 42.0f,  0.0f, false, true },
@@ -1319,12 +1318,14 @@ private:
 
 public:
     static inline const std::vector<float> kColumnWidths { 260.0f, 0.0f, 360.0f };
-    static constexpr float kTimelineH = 96.0f;
+    static constexpr float kTimelineH = 104.0f;
+    static constexpr float kTimelineGap = 8.0f;
+    static constexpr float kMinSpectrumWellH = 200.0f;
     static constexpr float kSpectrumShare = 0.44f;
     static constexpr float kMinSpectrumPanelH = 260.0f;
     static constexpr float kRightTabStripH = 30.0f;
     static constexpr float kRightTabGap = 10.0f;
-    static constexpr std::array<const char*, 3> kRightTabLabels { "MORPH", "LANES", "TIMBRE" };
+    static constexpr std::array<const char*, 4> kRightTabLabels { "MORPH", "LANES", "TIMBRE", "OUTPUT" };
 
     [[nodiscard]] static SessionPanels sessionPanels(UiRect area)
     {
@@ -1338,7 +1339,10 @@ public:
         const float height = cols[1].height;
         // The spectrum takes its share, but never so much that the right
         // panel cannot hold its widest tab plus the output group.
-        const float wanted = std::max(kMinSpectrumPanelH, height * kSpectrumShare);
+        // The curve timeline is docked under the spectrogram, so the panel
+        // grows by its height rather than taking it from the spectrogram.
+        const float wanted = std::max(kMinSpectrumPanelH, height * kSpectrumShare)
+                           + kTimelineH + kTimelineGap;
         const float spectrumH = std::max(0.0f, std::min(wanted, height - ThemeLayout::kColumnGap
                                                                 - minRightPanelHeight()));
         p.spectrum = { x, top, cols[2].x + cols[2].width - x, spectrumH };
@@ -1373,11 +1377,11 @@ public:
     {
         RightColumn r;
         r.content = ThemeLayout::panelContent(panel);
-        const auto top = rightTopArea(r.content);
+        const auto top = r.content;
         r.tabStrip = { top.x, top.y, top.width, std::min(kRightTabStripH, top.height) };
         const float rowsY = top.y + kRightTabStripH + kRightTabGap;
         r.rowArea = { top.x, rowsY, top.width, std::max(0.0f, top.y + top.height - rowsY) };
-        r.rows = &rightGroupRows(std::clamp(tab, 0, 2));
+        r.rows = &rightGroupRows(std::clamp(tab, 0, static_cast<int>(kRightTabLabels.size()) - 1));
         return r;
     }
 
@@ -1410,6 +1414,8 @@ public:
             { PageRowKind::control,        34, nullptr,     42.0f, 0.0f, false, true },
             { PageRowKind::control,        35, nullptr,     42.0f, 0.0f, false, true },
         };
+        if (tab == 3)
+            return rightOutputRows();
         return tab == 1 ? lanes : tab == 2 ? timbre : morph;
     }
 
@@ -1430,19 +1436,9 @@ public:
     [[nodiscard]] static float minRightPanelHeight() noexcept
     {
         float tallest = 0.0f;
-        for (int tab = 0; tab < 3; ++tab)
+        for (int tab = 0; tab < static_cast<int>(kRightTabLabels.size()); ++tab)
             tallest = std::max(tallest, rowsNeed(rightGroupRows(tab)));
-        return 3.0f * ThemeLayout::kPanelPad + kRightTabStripH + kRightTabGap + tallest
-            + ThemeLayout::columnHeight(pageLayoutItems(rightBottomRows()))
-            + ThemeRecipes::kDividerHeight;
-    }
-
-    // The top group may not run past the bottom group's engraved divider.
-    [[nodiscard]] static UiRect rightTopArea(UiRect right)
-    {
-        const float reserved = ThemeLayout::columnHeight(pageLayoutItems(rightBottomRows())) +
-                               ThemeRecipes::kDividerHeight;
-        return { right.x, right.y, right.width, std::max(0.0f, right.height - reserved) };
+        return 3.0f * ThemeLayout::kPanelPad + kRightTabStripH + kRightTabGap + tallest;
     }
 private:
 
@@ -1521,10 +1517,6 @@ private:
         const auto rightLayout = rightColumn(p.right, rightTab_);
         const auto& top = *rightLayout.rows;
         placePageWidgets(top, pageRowSlots(top, rightLayout.rowArea), widgets_);
-        const auto& bottom = rightBottomRows();
-        placePageWidgets(bottom, ThemeLayout::columnFromBottom(pageLayoutItems(bottom),
-                                                               rightLayout.content),
-                         widgets_);
     }
 
         void handleInteractionClick(visage::Point point, bool shift = false,

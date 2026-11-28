@@ -64,6 +64,25 @@ public:
     void setPlot(UiRect plot) noexcept { plot_ = plot; }
     [[nodiscard]] UiRect plot() const noexcept { return plot_; }
 
+    /** The normalised time window the plot shows: the spectrum's visible
+        time range, so the lane under it zooms and scrolls with it. */
+    void setView(float start, float end) noexcept
+    {
+        viewStart_ = std::clamp(start, 0.0f, 1.0f);
+        viewEnd_ = std::clamp(end, viewStart_ + 1.0e-4f, 1.0f + 1.0e-4f);
+    }
+    [[nodiscard]] float viewStart() const noexcept { return viewStart_; }
+    [[nodiscard]] float viewEnd() const noexcept { return viewEnd_; }
+
+    /** Screen x of a normalised time, and back (clamped to 0..1). */
+    [[nodiscard]] float screenX(float timeNorm) const noexcept
+    { return plot_.x + plot_.width * (timeNorm - viewStart_) / (viewEnd_ - viewStart_); }
+    [[nodiscard]] float timeAt(float screenX) const noexcept
+    {
+        const auto f = std::clamp((screenX - plot_.x) / std::max(1.0f, plot_.width), 0.0f, 1.0f);
+        return std::clamp(viewStart_ + f * (viewEnd_ - viewStart_), 0.0f, 1.0f);
+    }
+
     void setTab(CurveTab tab) noexcept { tab_ = tab; dragging_ = -1; }
     [[nodiscard]] CurveTab tab() const noexcept { return tab_; }
 
@@ -82,13 +101,13 @@ public:
     {
         const auto r = range(tab_);
         const auto v = (p.y - r.minY) / std::max(1.0e-6f, r.maxY - r.minY);
-        return { plot_.x + plot_.width * p.x, plot_.y + plot_.height * (1.0f - v) };
+        return { screenX(p.x), plot_.y + plot_.height * (1.0f - v) };
     }
 
     [[nodiscard]] CurvePoint fromScreen(UiPoint s) const noexcept
     {
         const auto r = range(tab_);
-        const auto x = std::clamp((s.x - plot_.x) / std::max(1.0f, plot_.width), 0.0f, 1.0f);
+        const auto x = timeAt(s.x);
         const auto v = std::clamp(1.0f - (s.y - plot_.y) / std::max(1.0f, plot_.height), 0.0f, 1.0f);
         return { x, r.minY + v * (r.maxY - r.minY) };
     }
@@ -296,6 +315,8 @@ private:
     [[nodiscard]] static std::size_t index(CurveTab tab) noexcept { return static_cast<std::size_t>(tab); }
 
     UiRect plot_ {};
+    float viewStart_ = 0.0f;
+    float viewEnd_ = 1.0f;
     CurveTab tab_ = CurveTab::morph;
     std::array<std::vector<CurvePoint>, 4> points_ = [] {
         std::array<std::vector<CurvePoint>, 4> initial;

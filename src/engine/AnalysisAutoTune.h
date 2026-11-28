@@ -48,6 +48,50 @@ namespace ats
     test recordings worse (docs/STATUS.md), so the search starts from the
     current settings instead.
 */
+/**
+    Form of the multi-resolution spectral term (AnalysisAutoTune::spectralLoss).
+
+    LogMagnitude is the original: Hann windows, spectral convergence plus mean
+    |log(a + eps) - log(b + eps)|.  Compressed follows the reconfiguration of
+    Schwaer & Mueller (IEEE SPL 2023): a flat-top window, log(1 + gamma x)
+    compression and a squared-l2 distance, which remove the leakage ripple a
+    Hann/log loss shows as a partial's frequency moves between bins.  Their
+    mutually prime frame sizes are not used: with a flat-top window a peak's
+    height barely depends on its bin offset, which is the effect the prime
+    sizes address.
+*/
+enum class SpectralLossVariant
+{
+    LogMagnitude,
+    Compressed,
+};
+
+/**
+    How AnalysisAutoTune::run spends its budget.
+
+    CoordinateDescent is the original: sweep the neighbours of the current
+    best, accept the first improvement, repeat.
+
+    GaussianProcess searches a fixed lattice around the starting settings
+    (lowest frequency x 2^(k/2), k = -4..12, up to the fundamental guard;
+    highest frequency x 0.25..2.25;
+    1 to 8 window cycles; hop 0.125, 0.25, 0.5): kGpInitialPoints evaluations
+    at the start and at quasi-random lattice points, then one evaluation at a
+    time where a Gaussian-process model of the score (Matern 5/2, one length
+    scale per setting on log2 axes, fitted under a log-normal prior) has the
+    largest expected improvement. The last kGpPolishShare of the budget is a
+    coordinate descent from the best lattice point, which can step off the
+    lattice. After Le Riche & Picheny 2021 (small initial design, Matern 5/2)
+    and Bull 2011 (priors on the length scales). The starting settings are
+    always evaluated, so the result is never worse than the start, and the
+    fundamental guard applies as in the other search.
+*/
+enum class AutoTuneSearch
+{
+    CoordinateDescent,
+    GaussianProcess,
+};
+
 struct AutoTuneRequest
 {
     const double* samples = nullptr;
@@ -60,12 +104,21 @@ struct AutoTuneRequest
     double whitenessWeight = 0.15;
     /** Weight of the residual-tonality term (Jehan & Schoner 2001); 0 disables it. */
     double tonalityWeight = 0.15;
+    /** Spectral-term form; LogMagnitude keeps the original score. */
+    SpectralLossVariant lossVariant = SpectralLossVariant::LogMagnitude;
+    /** Weight of bandItakuraSaito() on the 25 critical bands; 0 disables it. */
+    double bandDivergenceWeight = 0.0;
+    /** Search strategy; CoordinateDescent keeps the original behaviour. */
+    AutoTuneSearch search = AutoTuneSearch::CoordinateDescent;
+    /** Seed of the Gaussian-process search's initial design and model fit. */
+    unsigned seed = 1;
 };
 
 struct AutoTuneStep
 {
     AnalysisParams parameters {};
-    /** Combined score: spectralLoss + parsimony + weighted whiteness and tonality. */
+    /** Combined score: spectralLoss + parsimony + weighted whiteness, tonality
+        and band divergence. */
     double loss = 0.0;
     int partials = 0;
     double spectralLoss = 0.0;
@@ -73,6 +126,10 @@ struct AutoTuneStep
     double whiteness = 0.0;
     /** Mean critical-band tonality of the residual, in [0, 1]; 0 when disabled. */
     double tonality = 0.0;
+    /** bandItakuraSaito() of the resynthesis; 0 when disabled. */
+    double bandDivergence = 0.0;
+    /** 1-based index of the evaluation that produced this step. */
+    int evaluation = 0;
 };
 
 struct AutoTuneResult
@@ -87,6 +144,7 @@ struct AutoTuneResult
     double spectralLoss = 0.0;
     double whiteness = 0.0;
     double tonality = 0.0;
+    double bandDivergence = 0.0;
     int evaluations = 0;
     /** The starting point, then every accepted improvement, in order. */
     std::vector<AutoTuneStep> history;
@@ -102,6 +160,10 @@ public:
     static constexpr double kMinImprovement = 1.0e-4;
     static constexpr double kStrongPartialDb = 30.0;
     static constexpr double kFundamentalGuard = 0.9;
+    /** GaussianProcess: size of the initial design, the start included (d + 4). */
+    static constexpr int kGpInitialPoints = 8;
+    /** GaussianProcess: share of the budget left for the closing descent. */
+    static constexpr double kGpPolishShare = 0.4;
     /** residualWhiteness(): block length and autocorrelation lags L (Serra 1997). */
     static constexpr std::size_t kWhitenessBlock = 2048;
     static constexpr std::size_t kWhitenessLags = 64;
@@ -120,14 +182,42 @@ public:
                                                         const AutoTuneRequest& request,
                                                         AtsEngine::Progress progress = {});
 
+    /** log(1 + gamma x) compression of RMS-normalised magnitudes (Compressed). */
+    static constexpr double kCompressionGamma = 1.0;
+    /** bandItakuraSaito(): frame size and hop; a band power below this
+        fraction of the reference's mean band power counts as silent. */
+    static constexpr int kBandDivergenceFftSize = 2048;
+    static constexpr int kBandDivergenceHop = 512;
+    static constexpr double kBandDivergenceFloor = 1.0e-8;
+
     /**
         Multi-resolution spectral loss between two signals after RMS
-        normalisation, truncated to the shorter one: for FFT sizes 512, 1024
-        and 2048 (Hann, hop n/4), spectral convergence plus mean absolute
-        log-magnitude difference.  0 for identical signals.
+        normalisation, truncated to the shorter one, summed over FFT sizes
+        512, 1024 and 2048 (hop n/4).  LogMagnitude: Hann window, spectral
+        convergence plus mean absolute log-magnitude difference.  Compressed:
+        flat-top window, spectral convergence plus the mean squared
+        difference of log(1 + kCompressionGamma x).  0 for identical signals.
     */
     [[nodiscard]] static double spectralLoss(const double* reference, std::size_t referenceCount,
-                                             const double* candidate, std::size_t candidateCount);
+                                             const double* candidate, std::size_t candidateCount,
+                                             SpectralLossVariant variant = SpectralLossVariant::LogMagnitude);
+
+    /**
+        Itakura-Saito divergence of the candidate's critical-band power from
+        the reference's, D = sum nu_b d(P_ref / P_cand) / sum nu_b with
+        d(r) = r - ln r - 1, over STFT frames (Hann kBandDivergenceFftSize,
+        hop kBandDivergenceHop) of the RMS-normalised signals.  Band powers
+        are sums of bin powers (power domain, never averaged in dB) and nu_b
+        is the band's bin count, so wide bands weigh by their degrees of
+        freedom.  d is the negative log-likelihood of an observed power under
+        a model power for exponentially distributed bins (Fevotte, Bertin &
+        Durrieu 2009); it is scale-invariant per band, so quiet bands count.
+        Powers are floored at kBandDivergenceFloor x the reference's mean
+        band power.  0 for identical signals.
+    */
+    [[nodiscard]] static double bandItakuraSaito(const double* reference, std::size_t referenceCount,
+                                                 const double* candidate, std::size_t candidateCount,
+                                                 int sampleRate);
 
     /**
         Serra's residual correlation coefficient, c = sum_{l=1}^{L-1}

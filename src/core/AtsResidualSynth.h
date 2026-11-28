@@ -14,7 +14,7 @@ namespace ats
 
     ATSA's residual-only path (synthesis.c, do_synthesis / the grain path)
     renders each of the 25 critical bands as ONE sinusoid at the band centre
-    whose amplitude is ENG_RMS(band_energy) = sqrt(e / (window_size * 0.04)),
+    whose amplitude is ENG_RMS(band_energy) = sqrt(e / (window_size / 18)),
     linearly interpolated between frames, multiplied by `randi` (uniform noise
     in [-1, 1], linearly interpolated, renewed at the band-width rate) and by
     the residual gain.  That is a sinusoid with a random, piecewise-linear
@@ -81,8 +81,10 @@ std::size_t renderResidualBands(const ATS_SOUND* sound, const ResidualSynthParam
 /**
     Expected RMS of a steady band with energy `bandEnergy` under this
     renderer at gain 1 and any density: ENG_RMS(e, windowSize) / 3, where
-    1/3 = sqrt(E[sin^2] * E[randi^2]) = sqrt(1/2 * 2/9).  For level
-    calibration and tests.
+    1/3 = sqrt(E[sin^2] * E[randi^2]) = sqrt(1/2 * 2/9).  With
+    ATSA_NOISE_VARIANCE = 1/18 this is sqrt(2 e / windowSize), the RMS of
+    the analysed band (band_energy is the one-sided energy of a window; see
+    ATSA_RESIDUAL_LEVEL in atsa.h).  For level calibration and tests.
 */
 [[nodiscard]] double bandReferenceRms(double bandEnergy, int windowSize);
 

@@ -24,6 +24,14 @@ void AnalysisParams::toAnargs(ANARGS& out) const
     out.last_peak_cont = last_peak_cont;
     out.SMR_cont = SMR_cont;
     out.type = type;
+    out.ddm_center = ddmCenterPeaks ? 1 : 0;
+    out.tracker_mode = assignmentTracker ? 1 : 0;
+    out.track_test = trackLikelihoodTest ? 2 : (trackTest ? 1 : 0);
+    out.track_alpha = trackTestAlpha > 0.0 ? trackTestAlpha : 0.0;
+    out.floor_gate_db = peakFloorGateDb > 0.0 ? peakFloorGateDb : 0.0;
+    out.cluster_fit = clusterFit ? 1 : 0;
+    out.doublet_split = doubletSplit ? 1 : 0;
+    out.resid_floor = residFloor ? 1 : 0;
     if (multiRes)
     {
         out.multi_res = 1;
@@ -53,6 +61,15 @@ AnalysisParams AnalysisParams::fromAnargs(const ANARGS& a)
     p.last_peak_cont = a.last_peak_cont;
     p.SMR_cont = a.SMR_cont;
     p.type = a.type;
+    p.ddmCenterPeaks = a.ddm_center != 0;
+    p.assignmentTracker = a.tracker_mode == 1;
+    p.trackTest = a.track_test == 1;
+    p.trackLikelihoodTest = a.track_test == 2;
+    p.trackTestAlpha = a.track_alpha;
+    p.peakFloorGateDb = a.floor_gate_db;
+    p.clusterFit = a.cluster_fit != 0;
+    p.doubletSplit = a.doublet_split != 0;
+    p.residFloor = a.resid_floor != 0;
     p.multiRes = a.multi_res != 0;
     p.mrWinMult = a.mr_win_mult;
     p.mrCrossover = a.mr_crossover;

@@ -1,0 +1,222 @@
+--- a/src/atsa/atsa.h
++++ b/src/atsa/atsa.h
+@@ -151,6 +151,11 @@
+   int multi_res;
+   double mr_win_mult;
+   double mr_crossover;
++  /* ATSA_DDM_CENTER: 1 takes the frequency and amplitude of modulated peaks
++     from the DDM's window-centre estimate (see ddm_refine in tracker.c);
++     0 (default, and what a zeroed ANARGS gives) keeps the reassigned
++     frequency and window-gain amplitude, bit-identical to before. */
++  int ddm_center;
+   /* parameters computed from command line */
+   int first_smp;
+   int cycle_smp;
+@@ -478,6 +483,19 @@
+  * freq_dev and SMR_cont. frame_peaks[f] (frame_npeaks[f] peaks, SMR already
+  * evaluated) is taken over and ends up in ana_frames[f].peaks with track ids
+  * set; ana_frames[f].time is not touched. Returns the number of tracks. */
++/* ATSA_DDM_CENTER: full order-2 DDM result for one peak (see
++ * atsa_ddm_estimate in tracker.c): frequency (Hz) and amplitude at the window
++ * centre, chirp rate (Hz/s) and amplitude log-slope (nepers/s). */
++typedef struct {
++  double frq, amp, frq_slope, amp_slope;
++  /* relative residual of the unused third DDM equation: ~0 when the frame
++     fits one exp-quadratic component, large when a second component shares
++     the main lobe */
++  double misfit;
++  int ok;
++} ATSA_DDM_EST;
++void atsa_ddm_estimate(const double *samps, const double *window, const double *dwindow,
++                       int win_size, int srate, double f0, double n_c, ATSA_DDM_EST *out);
+ double *atsa_make_dwindow(const double *window, int win_size);
+ void atsa_ddm_slopes(const double *samps, const double *window, const double *dwindow,
+                      int win_size, int srate, double f0, double n_c,
+--- a/src/atsa/tracker.c
++++ b/src/atsa/tracker.c
+@@ -23,9 +23,6 @@
+ 
+ /* private function prototypes */
+ int compute_frames(ANARGS *anargs);
+-/* ATSA_STAGE_API: ddm_slopes is the public atsa_ddm_slopes (see atsa.h) */
+-#define ddm_slopes atsa_ddm_slopes
+-
+ /* atsa_make_dwindow
+  * =================
+  * ATSA_STAGE_API: central-difference derivative of the analysis window
+@@ -45,8 +42,8 @@
+   return dwindow;
+ }
+ 
+-/* ddm_slopes
+- * ==========
++/* atsa_ddm_estimate
++ * =================
+  * ATSA_DDM_SLOPES: estimate the within-frame frequency slope (chirp, Hz/s) and
+  * amplitude log-slope (nepers/s) of the partial near f0, by fitting the windowed
+  * segment to s(tau) = exp(b0 + b1*tau + b2*tau^2) (tau = sample offset from the
+@@ -55,16 +52,24 @@
+  * amp-slope = Re(b1)*sr. Validated against the harness prototype
+  * (tests/estimator_accuracy_test.c): 0.01% chirp-rate error on a linear chirp,
+  * exact AM-slope recovery. Inner products use the textbook -j convention
+- * (self-contained; independent of qatsh's +j fft). */
+-void ddm_slopes(const double *samps, const double *window, const double *dwindow,
+-                int win_size, int srate, double f0, double n_c,
+-                double *frq_slope, double *amp_slope)
++ * (self-contained; independent of qatsh's +j fft).
++ * ATSA_DDM_CENTER: also returns the frequency and amplitude at the window
++ * centre, frq = Im(b1)*sr/2pi and amp = |2 P0 / G| with
++ * G = sum h exp((b1 - j w0) tau + b2 tau^2) (the real signal's positive-
++ * frequency half; the image term is neglected). Unlike the reassigned
++ * frequency, which is the frequency at the frame's energy centroid, and the
++ * window-gain amplitude, which assumes a stationary main lobe, these hold for
++ * chirps and decays. ok = 0 when the system is singular. */
++void atsa_ddm_estimate(const double *samps, const double *window, const double *dwindow,
++                       int win_size, int srate, double f0, double n_c, ATSA_DDM_EST *out)
+ {
+   int n;
+   double w0 = TWOPI * f0 / (double)srate;
+   double p0r=0,p0i=0,p1r=0,p1i=0,p2r=0,p2i=0,dr=0,di=0,dtr=0,dti=0;
+-  *frq_slope = 0.0;
+-  *amp_slope = 0.0;
++  double p3r=0,p3i=0,d2r=0,d2i=0; /* ATSA_DDM_CENTER: third-equation check */
++  out->frq_slope = out->amp_slope = out->frq = out->amp = 0.0;
++  out->misfit = 1.0;
++  out->ok = 0;
+   for (n=0; n<win_size; n++) {
+     double tau = (double)n - n_c;
+     double ph = -w0 * tau;
+@@ -76,6 +81,8 @@
+     p2r += sh*tau*tau*c;  p2i += sh*tau*tau*sn;
+     dr  += sdh*c;         di  += sdh*sn;
+     dtr += sdh*tau*c;     dti += sdh*tau*sn;
++    p3r += sh*tau*tau*tau*c; p3i += sh*tau*tau*tau*sn;
++    d2r += sdh*tau*tau*c;    d2i += sdh*tau*tau*sn;
+   }
+   {
+     /* [a b; c d][b1;b2] = [e;f], a=P0,b=2P1,c=P1,d=2P2,
+@@ -94,14 +101,96 @@
+       double ecr=er*cr - ei*ci, eci=er*ci + ei*cr;           /* e*c */
+       double n2r=afr - ecr, n2i=afi - eci;                   /* a*f - e*c */
+       double b1r=(n1r*detr + n1i*deti) / detm;               /* Re(b1) */
++      double b1i=(n1i*detr - n1r*deti) / detm;               /* Im(b1) */
++      double b2r=(n2r*detr + n2i*deti) / detm;               /* Re(b2) */
+       double b2i=(n2i*detr - n2r*deti) / detm;               /* Im(b2) */
+       double sr=(double)srate;
+-      *frq_slope = b2i * sr * sr / PI;   /* 2*Im(b2)/(2pi) * sr^2 -> Hz/s */
+-      *amp_slope = b1r * sr;             /* Re(b1) 1/sample -> nepers/s */
++      double gr=0.0, gi=0.0, gm;
++      out->frq_slope = b2i * sr * sr / PI;   /* 2*Im(b2)/(2pi) * sr^2 -> Hz/s */
++      out->amp_slope = b1r * sr;             /* Re(b1) 1/sample -> nepers/s */
++      out->frq = b1i * sr / TWOPI;           /* Im(b1) rad/sample -> Hz */
++      /* ATSA_DDM_CENTER: G = sum h exp((b1 - j w0) tau + b2 tau^2) */
++      for (n=0; n<win_size; n++) {
++        double tau = (double)n - n_c;
++        double mag = window[n] * exp(b1r*tau + b2r*tau*tau);
++        double ph = (b1i - w0)*tau + b2i*tau*tau;
++        gr += mag * cos(ph);
++        gi += mag * sin(ph);
++      }
++      gm = sqrt(gr*gr + gi*gi);
++      /* ATSA_DDM_CENTER: the atom tau^2 h e^{-j w0 tau} gives a third
++         equation, b1 P2 + 2 b2 P3 = -2 P1 - D2 + j w0 P2, that the solve does
++         not use. It holds when the frame is one exp-quadratic component, so
++         its relative residual measures how far the model is from the data
++         (a second component in the main lobe breaks it). */
++      {
++        double lr = (b1r*p2r - b1i*p2i) + 2.0*(b2r*p3r - b2i*p3i);
++        double li = (b1r*p2i + b1i*p2r) + 2.0*(b2r*p3i + b2i*p3r);
++        double rr = -2.0*p1r - d2r - w0*p2i;
++        double ri = -2.0*p1i - d2i + w0*p2r;
++        double num = sqrt((lr-rr)*(lr-rr) + (li-ri)*(li-ri));
++        double den = sqrt(lr*lr + li*li) + sqrt(rr*rr + ri*ri);
++        out->misfit = den > 0.0 ? num / den : 1.0;
++      }
++      if (gm > 0.0 && isfinite(gm)) {
++        out->amp = 2.0 * sqrt(p0r*p0r + p0i*p0i) / gm;
++        out->ok = isfinite(out->amp) && isfinite(out->frq);
++      }
+     }
+   }
+ }
+ 
++/* ddm_refine
++ * ==========
++ * ATSA_DDM_CENTER: run the DDM on one detected peak; always store its slopes
++ * and, when `center`, replace the peak's frequency and amplitude with the
++ * window-centre estimates. The replacement is skipped (the reassigned and
++ * window-gain values stay) when the system is singular, when the misfit of the
++ * unused third DDM equation, scaled by win_size/1024, exceeds
++ * ATSA_DDM_MISFIT (a second component within about 3 bins, where the DDM
++ * estimate is worse than the reassigned one), when the frequency moves more
++ * than half a bin of the window, or when the amplitude changes by more than
++ * 2x. Threshold from tests/estimator_crb_bench.c: single components and
++ * neighbours 4+ bins away stay below 2.3e-3 at 20 dB SNR and above;
++ * neighbours 2-3 bins away are above 7e-3.
++ * It is also skipped for near-stationary peaks, where the reassigned and
++ * window-gain values are unbiased and the DDM's are noisier (about 30% more
++ * amplitude variance, since it fits more parameters): the replacement needs
++ * at least ATSA_DDM_MIN_NEPERS of amplitude change or ATSA_DDM_MIN_BINS of
++ * frequency glide across the window, by the DDM's own slopes. Below those the
++ * stationary estimators' bias is under about 0.01 dB. */
++#define ATSA_DDM_MISFIT 5.0e-3
++#define ATSA_DDM_MIN_NEPERS 0.25
++#define ATSA_DDM_MIN_BINS 0.5
++static void ddm_refine(const double *samps, const double *window, const double *dwindow,
++                       int win_size, int srate, double n_c, int center, ATS_PEAK *pk)
++{
++  ATSA_DDM_EST e;
++  atsa_ddm_estimate(samps, window, dwindow, win_size, srate, pk->frq, n_c, &e);
++  pk->frq_slope = e.frq_slope;
++  pk->amp_slope = e.amp_slope;
++  double span = (double)win_size / (double)srate; /* window length, s */
++  if (center && e.ok
++      && (fabs(e.amp_slope) * span >= ATSA_DDM_MIN_NEPERS
++          || fabs(e.frq_slope) * span * span >= ATSA_DDM_MIN_BINS)
++      && e.misfit * (double)win_size / 1024.0 <= ATSA_DDM_MISFIT
++      && fabs(e.frq - pk->frq) <= 0.5 * (double)srate / (double)win_size
++      && e.amp > 0.5 * pk->amp && e.amp < 2.0 * pk->amp) {
++    pk->frq = e.frq;
++    pk->amp = e.amp;
++  }
++}
++
++void atsa_ddm_slopes(const double *samps, const double *window, const double *dwindow,
++                     int win_size, int srate, double f0, double n_c,
++                     double *frq_slope, double *amp_slope)
++{
++  ATSA_DDM_EST e;
++  atsa_ddm_estimate(samps, window, dwindow, win_size, srate, f0, n_c, &e);
++  *frq_slope = e.frq_slope;
++  *amp_slope = e.amp_slope;
++}
++
+ /* atsa_track_frames
+  * =================
+  * ATSA_STAGE_API: Phase B of tracker(), the serial, order-dependent peak
+@@ -319,9 +408,9 @@
+                            s->polar_mags, s->polar_phase);
+   }
+   if (peaks != NULL)
+-    for (k = 0; k < peaks_size; k++)
+-      ddm_slopes(s->fsamps, c->window, c->dwindow, win_size, anargs->srate,
+-                 peaks[k].frq, (double)c->M_2, &peaks[k].frq_slope, &peaks[k].amp_slope);
++    for (k = 0; k < peaks_size; k++) /* ATSA_DDM_CENTER */
++      ddm_refine(s->fsamps, c->window, c->dwindow, win_size, anargs->srate,
++                 (double)c->M_2, anargs->ddm_center, &peaks[k]);
+   if (anargs->multi_res && c->crossover_bin >= anargs->lowest_bin) {
+     int lfilptr = c->win_samps[frame_n] - c->lM_2;
+     ATS_PEAK *lpeaks = NULL;
+@@ -346,9 +435,9 @@
+                           s->polar_mags, s->polar_phase);
+     set_mainlobe_gain(c->mlobe_gain, c->mlobe_res);
+     if (lpeaks != NULL) {
+-      for (k = 0; k < lpeaks_size; k++)
+-        ddm_slopes(s->lfsamps, c->lwindow, c->ldwindow, c->lwin_size, anargs->srate,
+-                   lpeaks[k].frq, (double)c->lM_2, &lpeaks[k].frq_slope, &lpeaks[k].amp_slope);
++      for (k = 0; k < lpeaks_size; k++) /* ATSA_DDM_CENTER */
++        ddm_refine(s->lfsamps, c->lwindow, c->ldwindow, c->lwin_size, anargs->srate,
++                   (double)c->lM_2, anargs->ddm_center, &lpeaks[k]);
+       for (k = 0; k < lpeaks_size; k++)
+         peaks = push_peak(&lpeaks[k], peaks, &peaks_size);
+       free(lpeaks);
