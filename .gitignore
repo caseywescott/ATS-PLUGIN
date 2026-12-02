@@ -23,3 +23,7 @@ mcp/
 *.ats
 !tests/fixtures/**/*.ats
 .deps/
+
+# Real-recording renders (large, regenerate with tests/real_audio_bench)
+reports/real-audio/compare-70hz/
+reports/real-audio/compare-ddm/

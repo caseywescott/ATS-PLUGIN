@@ -1077,13 +1077,74 @@ Verified: `build-core-arm64` `ctest` 126/126, the 35-patch stack reproduces
 the tree, manifest check passes. `build-arm64-ui` and the installed AU were
 not rebuilt.
 
+## Real-recording bench; DDM peaks on by default (2026-12-01)
+
+`tests/real_audio_bench.cpp` (not run by ctest) analyses recordings with 10
+configurations at 0 and -20 dB input and reports reference-free measures:
+spectral loss of the full resynthesis (`spectralLoss`, LogMagnitude), band
+Itakura-Saito, sounding partials, partial energy share, residual tonality and
+whiteness, and the change in partial share between the two levels. Run on the
+56 files of `test_audio/` (mono 44.1 kHz, first 10 s), at the plugin default
+lowest frequency (20 Hz) and at 70 Hz. Results, renders and the command are in
+`reports/real-audio/` (renders untracked, 396 MB). No ground truth: the
+spectral loss is the measure the synthetic bench found blind to partial
+errors on noisy sounds.
+
+Better / worse files by spectral loss against the default (70 Hz; 20 Hz in
+brackets), median partial count against the default:
+- `ddmCenterPeaks`: 39 / 14 (35 / 13), partials unchanged. The most
+  consistent result of all. **Now on by default** (`AnalysisParams` default
+  true; ATSA's `ANARGS` default stays off; the benches set it explicitly, so
+  their baselines are unchanged).
+- `clusterFit`, `doubletSplit`: no change on most files (5 / 15, 10 / 11).
+- likelihood test + `residFloor`: 13 / 40, partials x0.60; 8 dB gate:
+  19 / 34, x0.54; assignment + likelihood + `residFloor`: 26 / 30.
+- Sustained tonal sounds: the removers cut 10-70% of partials with the
+  partial energy share unchanged (upright bass arco E 278 -> 87, loss
+  better). The assignment matcher gives the largest gains on melodic sounds
+  (ney -1.04, cello glissando -0.64, violin loops) but fragments them (piano
+  46 -> 926 partials).
+- Cymbals, hats, shakers, drum fills: the removers raise the loss, often by
+  more than 0.5, but the full render's level stays within about 1 dB: the
+  energy moves to the residual (cymbal solo residual -5.3 -> -2.2 dB re
+  input). A change of texture the loss cannot judge; listening decides.
+- Level invariance: median |change in partial share| from 0 to -20 dB is
+  0.042 by default, 0.020-0.034 with any remover.
+- At 20 Hz the two clips shorter than the 200 ms window (0.11 s snare, 0.13 s
+  hat) fail to analyse in every configuration.
+
+Listening (2026-12-01, one listener, non-blind, `compare-70hz/`): the
+likelihood test + `residFloor` renders were often not better than the default
+across the samples. That agrees with the spectral loss (13 better / 40 worse)
+rather than with the synthetic bench. Some files were better, mostly the
+noisy and percussive ones as expected, but pitched sounds were not reliably
+better and sometimes had stronger artifacts. The likely mechanism, not yet
+checked: the test removes segments, not whole partials, so a real partial
+can lose part of a note and switch on and off, with that energy reappearing
+as residual noise. The removers stay opt-in and the
+"Track sinusoid test" toggle is not repointed. Both render sets predate the
+DDM default (DDM off in both).
+
+DDM A/B (2026-12-02, `reports/real-audio/compare-ddm/`, plugin default
+settings, one listener, non-blind, pairs ranked by spectrogram difference
+before listening): "on" preferred on violin shriek, violin solo loop and
+cello falling glissando (the glide and vibrato material DDM targets; the
+spectral loss had the glissando slightly worse, +0.08); equal on the cabasa;
+no audible difference elsewhere, including the two files where the loss said
+DDM was worse (gayageum vibrato C5 +0.27, flute stutter +0.51). No audible
+regression, so the default stays on.
+
+Verified with DDM on by default: `build-core-arm64` `ctest` 126/126,
+`build-arm64-ui` 143/143 (rebuilt, so it also carries the residual level
+fix). The installed AU was not reinstalled.
+
 ## Open items
 
 - Logic session (T-204) and plugin validation (ARCH-HOST-001).
 - `DSP-METER-001`: `tests/ui/spectrum_real_dispatch_test.cpp` does not exist.
-- `ddmCenterPeaks` (2026-11-27): decide the default by listening on real
-  recordings; the synthetic benches are mixed end to end. Not exposed in the
-  UI.
+- `ddmCenterPeaks`: on by default since 2026-12-01 (real-recording bench),
+  confirmed by the 2026-12-02 A/B (better on glides, otherwise inaudible).
+  Not exposed in the UI or saved in state.
 - `trackTest` (2026-11-27): needs real recordings at several levels before
   it can be the default; open cost is noise error on clean sounds at +10 dB.
   First listen (synthetic sounds, `reports/bench-sounds/compare/`, rendered

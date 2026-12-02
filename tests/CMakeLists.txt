@@ -894,3 +894,9 @@ add_test(NAME ats_transient_smear_accuracy_test COMMAND $<TARGET_FILE:ats_transi
 add_test(NAME ats_transient_layer_test COMMAND $<TARGET_FILE:ats_transient_layer_test>)
 add_test(NAME ats_math_expr_test COMMAND $<TARGET_FILE:ats_math_expr_test>)
 add_test(NAME timbre_motion_plan_test COMMAND $<TARGET_FILE:timbre_motion_plan_test>)
+
+# Reference-free bench of the opt-in analysis options on real recordings (not run by ctest).
+add_executable(real_audio_bench real_audio_bench.cpp)
+target_include_directories(real_audio_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src/core" "${CMAKE_CURRENT_SOURCE_DIR}/../src/engine" "${ATS_ATSA_SOURCE_DIR}")
+target_compile_features(real_audio_bench PRIVATE cxx_std_17)
+target_link_libraries(real_audio_bench PRIVATE ats_engine)

@@ -58,9 +58,10 @@ struct AnalysisParams
     bool reverseTracking = false;
     /** ANARGS.ddm_center: take modulated peaks' frequency and amplitude from
         the DDM window-centre estimate instead of reassignment and the
-        window-gain table (ATSA_DDM_CENTER). Opt-in; not saved in plugin
-        state. See docs/STATUS.md 2026-11-27. */
-    bool ddmCenterPeaks = false;
+        window-gain table (ATSA_DDM_CENTER). On by default in the plugin
+        from 2026-12-01 (real-recording bench, docs/STATUS.md); ATSA's own
+        default stays off. Not saved in plugin state. */
+    bool ddmCenterPeaks = true;
     /** ANARGS.tracker_mode = 1: slope-aware optimal-assignment peak matcher
         instead of the greedy one (ATSA_ASSIGN_TRACKER). Opt-in; not saved in
         plugin state. See docs/STATUS.md 2026-11-27. */
